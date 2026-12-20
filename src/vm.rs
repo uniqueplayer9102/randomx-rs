@@ -145,7 +145,7 @@ fn decode(program: &Program) -> Vec<Op> {
         let dst = (instr.dst as usize % REGISTERS_COUNT) as u8;
         let src = (instr.src as usize % REGISTERS_COUNT) as u8;
         let imm = instr.imm() as u64;
-        let mem_mask = |cond_l3: bool| -> MemMask {
+        let mem_mask = |_cond_l3: bool| -> MemMask {
             if instr.mod_mem() != 0 {
                 MemMask::L1
             } else {
@@ -282,7 +282,7 @@ pub struct Vm {
     pub dataset_offset: u64,
     pub scratchpad: Box<[u8]>,
     pub program: Option<Program>,
-    pub ops: Vec<Op>,
+    ops: Vec<Op>,
     pub temp_hash: [u8; 64],
     pub ma: u32,
     pub mx: u32,

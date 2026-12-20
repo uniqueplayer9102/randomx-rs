@@ -1,7 +1,6 @@
 //! RandomX programs: the 64-byte PRNG stream → instruction buffer + configuration.
 
 use crate::aes::{aesdec, aesenc, Block};
-use crate::blake2b::blake2b;
 use crate::superscalar::mulh;
 
 pub const PROGRAM_SIZE_V1: usize = 256;

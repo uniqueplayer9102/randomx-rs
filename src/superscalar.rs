@@ -6,7 +6,6 @@
 //! it), so the RNG consumption order and every rule must match the reference
 //! exactly.
 
-use crate::blake2b::blake2b;
 
 pub const SUPERSCALAR_LATENCY: usize = 170;
 pub const SUPERSCALAR_MAX_SIZE: usize = 3 * SUPERSCALAR_LATENCY + 2;
@@ -58,6 +57,7 @@ impl Blake2Generator {
 /// the program buffer and hashed by the reference tests).
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(non_camel_case_types)]
 pub enum SsType {
     ISUB_R = 0,
     IXOR_R = 1,

@@ -200,7 +200,6 @@ impl Dataset {
     /// Initialize items [start, end) (item numbers, not bytes).
     pub fn init_range(&mut self, cache: &Cache, start_item: u64, end_item: u64) {
         let start = (start_item as usize) * 8;
-        let end = (end_item as usize) * 8;
         for (idx, item_number) in (start_item..end_item).enumerate() {
             let item = cache.dataset_item(item_number);
             let off = start + idx * 8;
