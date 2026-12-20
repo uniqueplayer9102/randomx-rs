@@ -143,3 +143,19 @@ fn hash_vectors_v2() {
     assert_eq!(hash(&m, b"This is a test", true), "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f");
     assert_eq!(hash(&m, b"Lorem ipsum dolor sit amet", true), "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf");
 }
+
+#[test]
+fn batched_hash_matches_individual() {
+    use randomx_rs::{calculate_hash_first, calculate_hash_last, calculate_hash_next};
+    let m = light(key_cache());
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    let mut vm = Vm::new(0);
+    calculate_hash_first(&mut vm, b"input one");
+    calculate_hash_next(&mut vm, &m, b"input two", &mut a);
+    calculate_hash_last(&mut vm, &m, &mut b);
+    assert_eq!(hex(&a), "8d527ffef28f94dc50dcfdc8df96b27b22ca0ac4d657250174019309d7ab2c2f");
+    assert_eq!(hex(&b), "42c733f61ff8ef7839d8cee0c5bbf82f72d21707c2de6aadbf5b2620b40cdb02");
+    assert_eq!(hex(&calculate_hash(&mut Vm::new(0), &m, b"input one")), hex(&a));
+    assert_eq!(hex(&calculate_hash(&mut Vm::new(0), &m, b"input two")), hex(&b));
+}

@@ -688,6 +688,73 @@ pub fn calculate_hash(vm: &mut Vm, memory: &Memory, input: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Batched hashing, mirroring `randomx_calculate_hash_first`.
+/// Starts the scratchpad for `input` and saves the hash state in `vm`.
+pub fn calculate_hash_first(vm: &mut Vm, input: &[u8]) {
+    let mut temp_hash = crate::blake2b::blake2b_512(input);
+    vm.init_scratchpad(&mut temp_hash);
+    vm.temp_hash = temp_hash;
+}
+
+/// Batched hashing, mirroring `randomx_calculate_hash_next`.
+/// Finishes the hash started by `first`/`next`, writes it into `out`, and starts
+/// the next hash for `next_input` while refilling the scratchpad.
+pub fn calculate_hash_next(vm: &mut Vm, memory: &Memory, next_input: &[u8], out: &mut [u8; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    let saved_mxcsr = get_mxcsr();
+    #[cfg(target_arch = "x86_64")]
+    set_mxcsr(MXCSR_DEFAULT);
+    let mut temp_hash = vm.temp_hash;
+    for _ in 0..PROGRAM_COUNT - 1 {
+        vm.run(memory, &temp_hash);
+        temp_hash = crate::blake2b::blake2b_512(vm.reg.as_bytes());
+    }
+    vm.run(memory, &temp_hash);
+    // Finish the hash and start the next one in the same pass: the next input's
+    // Blake2b becomes the fill state, and hashAndFill writes a 64-byte hash into
+    // the A registers before the final 32-byte Blake2b over the register file.
+    let next_hash = crate::blake2b::blake2b_512(next_input);
+    let mut state: [Block; 4] = [
+        Block(next_hash[0..16].try_into().unwrap()),
+        Block(next_hash[16..32].try_into().unwrap()),
+        Block(next_hash[32..48].try_into().unwrap()),
+        Block(next_hash[48..64].try_into().unwrap()),
+    ];
+    let mut scratch_hash = [0u8; 64];
+    crate::program::hash_and_fill_aes_1r_x4(&mut vm.scratchpad, &mut scratch_hash, &mut state);
+    for i in 0..4 {
+        vm.reg.a[i].lo = bits_to_f64(u64::from_le_bytes(scratch_hash[i * 16..i * 16 + 8].try_into().unwrap()));
+        vm.reg.a[i].hi = bits_to_f64(u64::from_le_bytes(scratch_hash[i * 16 + 8..i * 16 + 16].try_into().unwrap()));
+    }
+    crate::blake2b::blake2b(out, vm.reg.as_bytes());
+    let mut next_seed = [0u8; 64];
+    for i in 0..4 {
+        next_seed[i * 16..i * 16 + 16].copy_from_slice(&state[i].0);
+    }
+    vm.temp_hash = next_seed;
+    #[cfg(target_arch = "x86_64")]
+    set_mxcsr(saved_mxcsr);
+}
+
+/// Batched hashing, mirroring `randomx_calculate_hash_last`.
+/// Finishes the hash started by `first`/`next` and writes it into `out`.
+pub fn calculate_hash_last(vm: &mut Vm, memory: &Memory, out: &mut [u8; 32]) {
+    #[cfg(target_arch = "x86_64")]
+    let saved_mxcsr = get_mxcsr();
+    #[cfg(target_arch = "x86_64")]
+    set_mxcsr(MXCSR_DEFAULT);
+    let mut temp_hash = vm.temp_hash;
+    for _ in 0..PROGRAM_COUNT - 1 {
+        vm.run(memory, &temp_hash);
+        temp_hash = crate::blake2b::blake2b_512(vm.reg.as_bytes());
+    }
+    vm.run(memory, &temp_hash);
+    let final_hash = vm.get_final_result(memory);
+    out.copy_from_slice(&final_hash);
+    #[cfg(target_arch = "x86_64")]
+    set_mxcsr(saved_mxcsr);
+}
+
 /// Commitment = Blake2b-256(input || hash).
 pub fn calculate_commitment(input: &[u8], hash: &[u8; 32]) -> [u8; 32] {
     let mut st = crate::blake2b::Blake2bState::new(32);

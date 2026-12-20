@@ -260,6 +260,9 @@ pub fn hash_and_fill_aes_1r_x4(scratchpad: &mut [u8], hash_out: &mut [u8; 64], f
     let mut hs = AES_HASH_1R_STATE;
     let k = &AES_GEN_1R_KEYS;
     let mut fs = *fill_state;
+    // One logical pass over the scratchpad: hash each 64-byte chunk, then
+    // overwrite it with the refilled stream (the reference splits the loop in
+    // two only to keep its prefetch pointer in bounds).
     for chunk in scratchpad.chunks_exact_mut(64) {
         hs[0] = aesenc(hs[0], Block(chunk[0..16].try_into().unwrap()));
         hs[1] = aesdec(hs[1], Block(chunk[16..32].try_into().unwrap()));

@@ -8,7 +8,10 @@ pub mod superscalar;
 pub mod vm;
 
 pub use dataset::{reciprocal, Cache, Dataset, Memory};
-pub use vm::{calculate_commitment, calculate_hash, Vm, FLAG_V2};
+pub use vm::{
+    calculate_commitment, calculate_hash, calculate_hash_first, calculate_hash_last, calculate_hash_next, Vm,
+    FLAG_V2,
+};
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
