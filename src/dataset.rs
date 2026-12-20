@@ -197,6 +197,38 @@ impl Dataset {
         Dataset { memory: vec![0u64; (DATASET_SIZE_BYTES / 8) as usize] }
     }
 
+    /// Initialize items [start, end) (item numbers, not bytes) with `threads`
+    /// worker threads. Each chunk of the output is owned by exactly one worker,
+    /// so the disjoint slices can be filled in parallel without locking.
+    pub fn init_range_parallel(&mut self, cache: &Cache, start_item: u64, end_item: u64, threads: usize) {
+        let threads = threads.max(1);
+        let total = end_item.saturating_sub(start_item);
+        if threads == 1 || total < (threads as u64) * 64 {
+            self.init_range(cache, start_item, end_item);
+            return;
+        }
+        let per = (total + threads as u64 - 1) / threads as u64;
+        let workers = (total + per - 1) / per;
+        let start = start_item as usize * 8;
+        let words = total as usize * 8;
+        let region = &mut self.memory[start..start + words];
+        std::thread::scope(|scope| {
+            let mut rest = region;
+            for w in 0..workers {
+                let first_item = start_item + w as u64 * per;
+                let count = per.min(total - w as u64 * per);
+                let (mine, tail) = rest.split_at_mut(count as usize * 8);
+                rest = tail;
+                scope.spawn(move || {
+                    for idx in 0..count as usize {
+                        let item = cache.dataset_item(first_item + idx as u64);
+                        mine[idx * 8..idx * 8 + 8].copy_from_slice(&item);
+                    }
+                });
+            }
+        });
+    }
+
     /// Initialize items [start, end) (item numbers, not bytes).
     pub fn init_range(&mut self, cache: &Cache, start_item: u64, end_item: u64) {
         let start = (start_item as usize) * 8;

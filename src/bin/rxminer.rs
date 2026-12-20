@@ -7,7 +7,7 @@
 //!   bench  [nonces]            measure light-mode hash rate
 //!
 //! Options: --key <key> (cache key, default "RandomX example key"),
-//!          --v2 (select the V2 program format).
+//!          --v2 (select the V2 program format), --threads N (bench workers).
 
 use randomx_rs::{calculate_commitment, calculate_hash, Cache, Memory, Vm, FLAG_V2};
 use std::sync::Arc;
@@ -36,6 +36,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut key: Vec<u8> = DEFAULT_KEY.to_vec();
     let mut flags: u32 = 0;
+    let mut threads: usize = 1;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -48,6 +49,13 @@ fn main() {
                 key = args[i].clone().into_bytes();
             }
             "--v2" => flags |= FLAG_V2,
+            "--threads" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                threads = args[i].parse().unwrap_or(1).max(1);
+            }
             "-h" | "--help" => usage(),
             other => rest.push(other.to_string()),
         }
@@ -97,13 +105,36 @@ fn main() {
             let nonces: u64 = rest.get(1).and_then(|v| v.parse().ok()).unwrap_or(5);
             let cache = Arc::new(Cache::new(&key));
             let memory = Memory::Light(cache);
-            let mut vm = Vm::new(flags);
-            let _ = calculate_hash(&mut vm, &memory, b"warmup");
             let start = Instant::now();
-            let mut last = [0u8; 32];
-            for n in 0..nonces {
-                last = calculate_hash(&mut vm, &memory, &n.to_le_bytes());
-            }
+            let hashes: Vec<[u8; 32]> = if threads <= 1 {
+                let mut vm = Vm::new(flags);
+                let _ = calculate_hash(&mut vm, &memory, b"warmup");
+                (0..nonces)
+                    .map(|n| calculate_hash(&mut vm, &memory, &n.to_le_bytes()))
+                    .collect()
+            } else {
+                let per = (nonces + threads as u64 - 1) / threads as u64;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..threads)
+                        .map(|w| {
+                            let memory = memory.clone();
+                            let first = w as u64 * per;
+                            let count = per.min(nonces.saturating_sub(first));
+                            scope.spawn(move || {
+                                let mut vm = Vm::new(flags);
+                                let _ = calculate_hash(&mut vm, &memory, b"warmup");
+                                (first..first + count)
+                                    .map(|n| calculate_hash(&mut vm, &memory, &n.to_le_bytes()))
+                                    .collect::<Vec<[u8; 32]>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("bench worker panicked"))
+                        .collect()
+                })
+            };
             let elapsed = start.elapsed();
             let secs = elapsed.as_secs_f64();
             println!(
@@ -111,7 +142,7 @@ fn main() {
                 nonces,
                 secs,
                 nonces as f64 / secs,
-                randomx_rs::hex(&last)
+                randomx_rs::hex(hashes.last().unwrap())
             );
         }
         _ => usage(),
