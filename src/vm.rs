@@ -351,6 +351,12 @@ impl Vm {
     }
 
     fn execute(&mut self, memory: &Memory) {
+        // The reference builds a fresh NativeRegisterFile per run(): integer and
+        // float registers start at zero, only the group-A registers carry over
+        // from `reg.a` (set by generate_and_init).
+        self.reg.r = [0u64; REGISTERS_COUNT];
+        self.reg.f = [VecF64 { lo: 0.0, hi: 0.0 }; REGISTER_COUNT_FLT];
+        self.reg.e = [VecF64 { lo: 0.0, hi: 0.0 }; REGISTER_COUNT_FLT];
         let reg = &mut self.reg;
         let config = &self.config;
         let ops = &self.ops;
@@ -562,7 +568,10 @@ impl Vm {
                         let d = dst as usize;
                         reg.r[d] = reg.r[d].wrapping_add(imm);
                         if reg.r[d] & cond_mask == 0 {
-                            pc = target as usize;
+                            // The reference does pc = ibc.target and then still runs the
+                            // loop's ++pc, so the jump lands on target + 1 (target is the
+                            // index of the last write to creg, -1 before any write).
+                            pc = (target + 1) as usize;
                             continue;
                         }
                     }
