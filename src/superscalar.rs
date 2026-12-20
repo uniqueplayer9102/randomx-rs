@@ -76,7 +76,7 @@ pub enum SsType {
 }
 
 impl SsType {
-    fn from_u8(v: u8) -> Option<SsType> {
+    pub fn from_u8(v: u8) -> Option<SsType> {
         use SsType::*;
         Some(match v {
             0 => ISUB_R,

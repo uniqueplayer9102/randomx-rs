@@ -3,7 +3,7 @@
 use crate::argon2::{argon2_fill_memory, ARGON_MEMORY_KIB};
 use crate::blake2b::blake2b_256;
 use crate::program::{DATASET_BASE_SIZE, DATASET_EXTRA_SIZE};
-use crate::superscalar::{execute_superscalar, generate_superscalar, Blake2Generator, SuperscalarProgram};
+use crate::superscalar::{generate_superscalar, Blake2Generator, SuperscalarProgram};
 use std::sync::Arc;
 
 pub const CACHE_SIZE_BYTES: usize = ARGON_MEMORY_KIB as usize * 1024;
@@ -34,11 +34,100 @@ pub fn reciprocal(divisor: u32) -> u64 {
     (q << shift).wrapping_add((r << shift) / d)
 }
 
+/// A superscalar instruction decoded once at cache init: opcode dispatch and
+/// immediate preparation are hoisted out of `execute_superscalar`.
+#[derive(Clone, Copy)]
+pub enum SsOp {
+    SubR { dst: u8, src: u8 },
+    XorR { dst: u8, src: u8 },
+    AddRS { dst: u8, src: u8, shift: u32 },
+    MulR { dst: u8, src: u8 },
+    RorC { dst: u8, shift: u32 },
+    AddC { dst: u8, imm: u64 },
+    XorC { dst: u8, imm: u64 },
+    MulHR { dst: u8, src: u8 },
+    SMulHR { dst: u8, src: u8 },
+    MulRcp { dst: u8, rcp: u64 },
+}
+
+pub fn decode_ss(prog: &SuperscalarProgram, reciprocals: &[u64]) -> Vec<SsOp> {
+    use crate::superscalar::SsType::*;
+    let mut out = Vec::with_capacity(prog.program.len());
+    for instr in &prog.program {
+        let dst = instr.dst as u8;
+        let src = instr.src as u8;
+        let ty = crate::superscalar::SsType::from_u8(instr.opcode).unwrap_or(IXOR_R);
+        out.push(match ty {
+            ISUB_R => SsOp::SubR { dst, src },
+            IXOR_R => SsOp::XorR { dst, src },
+            IADD_RS => SsOp::AddRS { dst, src, shift: instr.mod_shift() },
+            IMUL_R => SsOp::MulR { dst, src },
+            IROR_C => SsOp::RorC { dst, shift: instr.imm32 & 63 },
+            IADD_C7 | IADD_C8 | IADD_C9 => SsOp::AddC { dst, imm: (instr.imm32 as i32 as i64) as u64 },
+            IXOR_C7 | IXOR_C8 | IXOR_C9 => SsOp::XorC { dst, imm: (instr.imm32 as i32 as i64) as u64 },
+            IMULH_R => SsOp::MulHR { dst, src },
+            ISMULH_R => SsOp::SMulHR { dst, src },
+            IMUL_RCP => SsOp::MulRcp { dst, rcp: reciprocals.get(instr.imm32 as usize).copied().unwrap_or(0) },
+        });
+    }
+    out
+}
+
+#[inline]
+fn run_ss(r: &mut [u64; 8], ops: &[SsOp]) {
+    for op in ops {
+        match *op {
+            SsOp::SubR { dst, src } => {
+                let d = dst as usize;
+                r[d] = r[d].wrapping_sub(r[src as usize]);
+            }
+            SsOp::XorR { dst, src } => {
+                let d = dst as usize;
+                r[d] ^= r[src as usize];
+            }
+            SsOp::AddRS { dst, src, shift } => {
+                let d = dst as usize;
+                r[d] = r[d].wrapping_add(r[src as usize] << shift);
+            }
+            SsOp::MulR { dst, src } => {
+                let d = dst as usize;
+                r[d] = r[d].wrapping_mul(r[src as usize]);
+            }
+            SsOp::RorC { dst, shift } => {
+                let d = dst as usize;
+                r[d] = r[d].rotate_right(shift);
+            }
+            SsOp::AddC { dst, imm } => {
+                let d = dst as usize;
+                r[d] = r[d].wrapping_add(imm);
+            }
+            SsOp::XorC { dst, imm } => {
+                let d = dst as usize;
+                r[d] ^= imm;
+            }
+            SsOp::MulHR { dst, src } => {
+                let d = dst as usize;
+                r[d] = crate::superscalar::mulh(r[d], r[src as usize]);
+            }
+            SsOp::SMulHR { dst, src } => {
+                let d = dst as usize;
+                r[d] = crate::superscalar::smulh(r[d] as i64, r[src as usize] as i64) as u64;
+            }
+            SsOp::MulRcp { dst, rcp } => {
+                let d = dst as usize;
+                r[d] = r[d].wrapping_mul(rcp);
+            }
+        }
+    }
+}
+
 pub struct Cache {
     /// Cache memory, 256 MiB, viewed as u64 little-endian words.
     pub memory: Vec<u64>,
     pub programs: Vec<SuperscalarProgram>,
     pub reciprocals: Vec<u64>,
+    /// Pre-decoded superscalar programs, index-aligned with `programs`.
+    pub compiled: Vec<Vec<SsOp>>,
     pub key: Vec<u8>,
 }
 
@@ -61,7 +150,8 @@ impl Cache {
             }
             programs.push(prog);
         }
-        Cache { memory, programs, reciprocals, key: key.to_vec() }
+        let decoded: Vec<Vec<SsOp>> = programs.iter().map(|p| decode_ss(p, &reciprocals)).collect();
+        Cache { memory, programs, reciprocals, compiled: decoded, key: key.to_vec() }
     }
 
     /// Byte view of the first `n` bytes of the cache memory.
@@ -87,7 +177,7 @@ impl Cache {
         let mut register_value = item_number;
         for i in 0..CACHE_ACCESSES {
             let mix = self.item_ptr(register_value & (CACHE_ITEMS - 1));
-            execute_superscalar(&mut rl, &self.programs[i], &self.reciprocals);
+            run_ss(&mut rl, &self.compiled[i]);
             for q in 0..8 {
                 rl[q] ^= mix[q];
             }
