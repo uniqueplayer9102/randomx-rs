@@ -1,0 +1,25 @@
+[package]
+name = "randomx-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust RandomX (v1 and v2) implementation: cache, dataset, interpreter VM and miner"
+license = "BSD-3-Clause"
+
+[lib]
+name = "randomx_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rxminer"
+path = "src/bin/rxminer.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

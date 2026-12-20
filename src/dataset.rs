@@ -1,0 +1,148 @@
+//! Cache (256 MiB Argon2d memory + 8 superscalar programs) and Dataset.
+
+use crate::argon2::{argon2_fill_memory, ARGON_MEMORY_KIB};
+use crate::blake2b::blake2b_256;
+use crate::program::{DATASET_BASE_SIZE, DATASET_EXTRA_SIZE};
+use crate::superscalar::{execute_superscalar, generate_superscalar, Blake2Generator, SuperscalarProgram};
+use std::sync::Arc;
+
+pub const CACHE_SIZE_BYTES: usize = ARGON_MEMORY_KIB as usize * 1024;
+pub const CACHE_ITEMS: u64 = (CACHE_SIZE_BYTES / 64) as u64;
+pub const CACHE_ACCESSES: usize = 8;
+pub const DATASET_SIZE_BYTES: u64 = DATASET_BASE_SIZE + DATASET_EXTRA_SIZE;
+pub const DATASET_ITEMS: u64 = DATASET_SIZE_BYTES / 64;
+pub const ITEM_SIZE: usize = 64;
+
+const SUPERScalar_MUL0: u64 = 6364136223846793005;
+const ADD1: u64 = 9298411001130361340;
+const ADD2: u64 = 12065312585734608966;
+const ADD3: u64 = 9306329213124626780;
+const ADD4: u64 = 5281919268842080866;
+const ADD5: u64 = 10536153434571861004;
+const ADD6: u64 = 3398623926847679864;
+const ADD7: u64 = 9549104520008361294;
+
+/// rcp = 2^x / divisor for highest integer x such that rcp < 2^64.
+/// divisor must not be 0 or a power of 2.
+pub fn reciprocal(divisor: u32) -> u64 {
+    debug_assert!(divisor != 0 && (divisor & (divisor - 1)) != 0);
+    let p2exp63: u64 = 1u64 << 63;
+    let d = divisor as u64;
+    let q = p2exp63 / d;
+    let r = p2exp63 % d;
+    let shift = 64 - (divisor as u64).leading_zeros();
+    (q << shift).wrapping_add((r << shift) / d)
+}
+
+pub struct Cache {
+    /// Cache memory, 256 MiB, viewed as u64 little-endian words.
+    pub memory: Vec<u64>,
+    pub programs: Vec<SuperscalarProgram>,
+    pub reciprocals: Vec<u64>,
+    pub key: Vec<u8>,
+}
+
+impl Cache {
+    pub fn new(key: &[u8]) -> Cache {
+        let mut memory = vec![0u64; CACHE_SIZE_BYTES / 8];
+        argon2_fill_memory(key, &mut memory);
+
+        let mut gen = Blake2Generator::new(key, 0);
+        let mut programs = Vec::with_capacity(CACHE_ACCESSES);
+        let mut reciprocals = Vec::new();
+        for _ in 0..CACHE_ACCESSES {
+            let mut prog = generate_superscalar(&mut gen);
+            for instr in &mut prog.program {
+                if instr.opcode == crate::superscalar::SsType::IMUL_RCP as u8 {
+                    let rcp = reciprocal(instr.imm32);
+                    instr.imm32 = reciprocals.len() as u32;
+                    reciprocals.push(rcp);
+                }
+            }
+            programs.push(prog);
+        }
+        Cache { memory, programs, reciprocals, key: key.to_vec() }
+    }
+
+    /// Byte view of the first `n` bytes of the cache memory.
+    #[inline]
+    pub fn item_ptr(&self, item: u64) -> &[u64] {
+        let idx = (item as usize) * 8;
+        &self.memory[idx..idx + 8]
+    }
+
+    /// Generate one 64-byte dataset item (the reference's `initDatasetItem`).
+    #[inline]
+    pub fn dataset_item(&self, item_number: u64) -> [u64; 8] {
+        let mut rl = [0u64; 8];
+        let r0 = (item_number.wrapping_add(1)).wrapping_mul(SUPERScalar_MUL0);
+        rl[0] = r0;
+        rl[1] = r0 ^ ADD1;
+        rl[2] = r0 ^ ADD2;
+        rl[3] = r0 ^ ADD3;
+        rl[4] = r0 ^ ADD4;
+        rl[5] = r0 ^ ADD5;
+        rl[6] = r0 ^ ADD6;
+        rl[7] = r0 ^ ADD7;
+        let mut register_value = item_number;
+        for i in 0..CACHE_ACCESSES {
+            let mix = self.item_ptr(register_value & (CACHE_ITEMS - 1));
+            execute_superscalar(&mut rl, &self.programs[i], &self.reciprocals);
+            for q in 0..8 {
+                rl[q] ^= mix[q];
+            }
+            register_value = rl[self.programs[i].addr_reg];
+        }
+        rl
+    }
+}
+
+/// The 2 GiB dataset. Only allocate when actually mining in fast mode.
+pub struct Dataset {
+    pub memory: Vec<u64>,
+}
+
+impl Dataset {
+    pub fn new_empty() -> Dataset {
+        Dataset { memory: vec![0u64; (DATASET_SIZE_BYTES / 8) as usize] }
+    }
+
+    /// Initialize items [start, end) (item numbers, not bytes).
+    pub fn init_range(&mut self, cache: &Cache, start_item: u64, end_item: u64) {
+        let start = (start_item as usize) * 8;
+        let end = (end_item as usize) * 8;
+        for (idx, item_number) in (start_item..end_item).enumerate() {
+            let item = cache.dataset_item(item_number);
+            let off = start + idx * 8;
+            self.memory[off..off + 8].copy_from_slice(&item);
+        }
+    }
+
+    #[inline]
+    pub fn item(&self, item_number: u64) -> &[u64] {
+        let idx = (item_number as usize) * 8;
+        &self.memory[idx..idx + 8]
+    }
+}
+
+#[derive(Clone)]
+pub enum Memory {
+    /// Full 2 GiB dataset (fast mining mode)
+    Full(Arc<Dataset>),
+    /// Cache only: dataset items computed on the fly (light verification mode)
+    Light(Arc<Cache>),
+}
+
+impl Memory {
+    pub fn cache(&self) -> Option<&Arc<Cache>> {
+        match self {
+            Memory::Full(_) => None,
+            Memory::Light(c) => Some(c),
+        }
+    }
+}
+
+/// Run a superscalar program hash over a 64-byte program buffer (for tests).
+pub fn superscalar_program_hash(prog: &SuperscalarProgram) -> [u8; 32] {
+    blake2b_256(&prog.to_bytes())
+}
