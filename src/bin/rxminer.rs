@@ -5,6 +5,7 @@
 //!   verify <key> <hex-or-text> hash with an explicit cache key
 //!   commit <hex-or-text>       print the hash and its commitment
 //!   bench  [nonces]            measure light-mode hash rate
+//!   mine   [bits] [max_nonce]  search for a nonce with N leading zero bits
 //!
 //! Options: --key <key> (cache key, default "RandomX example key"),
 //!          --v2 (select the V2 program format), --threads N (bench workers).
@@ -145,6 +146,79 @@ fn main() {
                 randomx_rs::hex(hashes.last().unwrap())
             );
         }
+        "mine" => {
+            // Minimal proof-of-work loop: hash nonces per thread until a hash
+            // starts with `--target` zero bits, print the winner and its hash.
+            let target_bits: u32 = rest
+                .get(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16)
+                .min(256);
+            let limit: u64 = rest.get(2).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+            let cache = Arc::new(Cache::new(&key));
+            let memory = Memory::Light(cache);
+            let start = Instant::now();
+            let found = std::sync::atomic::AtomicU64::new(0);
+            let result: std::sync::Mutex<Option<(u64, [u8; 32])>> = std::sync::Mutex::new(None);
+            let per = if limit == u64::MAX {
+                u64::MAX / threads as u64
+            } else {
+                (limit + threads as u64 - 1) / threads as u64
+            };
+            std::thread::scope(|scope| {
+                for w in 0..threads {
+                    let memory = memory.clone();
+                    let start_nonce = w as u64 * per;
+                    let end_nonce = start_nonce.saturating_add(per).min(limit);
+                    let found = &found;
+                    let result = &result;
+                    scope.spawn(move || {
+                        let mut vm = Vm::new(flags);
+                        let mut nonce = start_nonce;
+                        while nonce < end_nonce {
+                            if found.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                                return;
+                            }
+                            let h = calculate_hash(&mut vm, &memory, &nonce.to_le_bytes());
+                            if leading_zero_bits(&h) >= target_bits {
+                                found.store(1, std::sync::atomic::Ordering::Relaxed);
+                                let mut slot = result.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some((nonce, h));
+                                }
+                                return;
+                            }
+                            nonce += 1;
+                        }
+                    });
+                }
+            });
+            let winner = result.lock().unwrap().to_owned();
+            if let Some((nonce, hash)) = winner {
+                println!(
+                    "found nonce {} -> {} ({} leading zero bits in {:.1}s)",
+                    nonce,
+                    randomx_rs::hex(&hash),
+                    leading_zero_bits(&hash),
+                    start.elapsed().as_secs_f64()
+                );
+            } else {
+                println!("no match in {} nonces ({:.1}s)", limit, start.elapsed().as_secs_f64());
+            }
+        }
         _ => usage(),
     }
+}
+
+fn leading_zero_bits(h: &[u8; 32]) -> u32 {
+    let mut bits = 0;
+    for b in h {
+        if *b == 0 {
+            bits += 8;
+        } else {
+            bits += b.leading_zeros();
+            break;
+        }
+    }
+    bits
 }
