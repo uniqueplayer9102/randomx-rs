@@ -405,12 +405,6 @@ impl Vm {
                 }
             }
 
-            if std::env::var("RXTRACE").is_ok() && _ic == 0 {
-                eprintln!("sp0 {} sp1 {}", sp_addr0, sp_addr1);
-                eprint!("afterpre r:"); for i in 0..8 { eprint!(" {:016x}", reg.r[i]); } eprintln!();
-                for i in 0..4 { eprintln!("f{} {:016x} {:016x}", i, reg.f[i].lo.to_bits(), reg.f[i].hi.to_bits()); }
-                for i in 0..4 { eprintln!("e{} {:016x} {:016x}", i, reg.e[i].lo.to_bits(), reg.e[i].hi.to_bits()); }
-            }
             // ---- instruction loop ----
             let mut pc: usize = 0;
             let n = ops.len();
@@ -596,11 +590,6 @@ impl Vm {
                 pc += 1;
             }
 
-            if std::env::var("RXTRACE").is_ok() && _ic == 0 {
-                eprint!("afterexec r:"); for i in 0..8 { eprint!(" {:016x}", reg.r[i]); } eprintln!();
-                for i in 0..4 { eprintln!("f{} {:016x} {:016x}", i, reg.f[i].lo.to_bits(), reg.f[i].hi.to_bits()); }
-                for i in 0..4 { eprintln!("e{} {:016x} {:016x}", i, reg.e[i].lo.to_bits(), reg.e[i].hi.to_bits()); }
-            }
             // ---- end of iteration ----
             // The dataset item for this iteration is at the *current* ma.
             let read_ptr = dataset_offset + (ma as u64 & CACHE_LINE_ALIGN_MASK);
