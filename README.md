@@ -1,22 +1,21 @@
 # randomx-rs
 
-Pure-Rust, dependency-free implementation of [RandomX](https://github.com/tevador/RandomX) (v1 and v2), targeting bit-identical results with the C++ reference.
+Pure-Rust, dependency-free implementation of [RandomX](https://github.com/tevador/RandomX) (v1 and v2), matching the C++ reference bit for bit.
 
-## Status (work in progress)
+## Status
 
-**Verified against the official RandomX test vectors:**
+All official RandomX test vectors pass:
 
 - Blake2b / Blake2b-long
 - AES round primitives (AES-NI + software fallback, identical results)
 - AesGenerator1R, AesGenerator4R, AesHash1R
 - Reciprocals (`randomx_reciprocal`)
-- SuperscalarHash program generator (matches reference instruction-for-instruction, all 10 test hashes pass)
+- SuperscalarHash program generator (matches reference instruction-for-instruction)
 - Argon2d cache initialization (256 MiB, matches reference checkpoints)
 - Dataset item generation (matches reference item hashes)
+- End-to-end hash vectors for both v1 and v2 (`hash_vectors_v1`, `hash_vectors_v2`)
 
-**Not yet passing:**
-
-- End-to-end hash vectors (`hash_vectors_v1`, `hash_vectors_v2`) — the interpreter VM matches the reference through the first half of the first program iteration, then diverges during instruction execution. See "Known issues" below.
+The interpreter VM is verified instruction-by-instruction against the reference for all 2048 program iterations.
 
 ## Layout
 
@@ -25,17 +24,27 @@ Pure-Rust, dependency-free implementation of [RandomX](https://github.com/tevado
 - `src/argon2.rs` — Argon2d memory fill
 - `src/superscalar.rs` — SuperscalarHash generator + executor
 - `src/program.rs` — program generation (AesGenerator4R), register file, FP conversions
-- `src/dataset.rs` — Cache and Dataset
+- `src/dataset.rs` — Cache and Dataset (with pre-decoded superscalar programs)
 - `src/vm.rs` — bytecode interpreter VM (`calculate_hash`, `Vm`, `FLAG_V2`)
-- `src/bin/rxminer.rs` — miner CLI (placeholder)
+- `src/bin/rxminer.rs` — CLI: `hash`, `verify`, `commit`, `bench`
 - `tests/vectors.rs` — reference known-answer tests
 - `examples/` — debugging helpers used to diff intermediate state against the C++ reference
 
-## Known issues
+## CLI
 
-1. **VM instruction execution diverges from the reference** for some instructions. The pre-iteration state (scratchpad, converted F/E registers) matches exactly; the register file after executing one 256-instruction program does not. Suspected areas: soft-float rounding-mode handling for `f64` ops when `fprc` changes (SSE2 MXCSR vs. Rust codegen), `FSWAP_R` / F/E register indexing, `CBRANCH`/`CFROUND` decode semantics, `IADD_RS` displacement handling, and sign-extension of immediates.
-2. **Performance**: the VM is a naive interpreter. No JIT yet. Light-mode hashing recomputes dataset items on the fly (slow). The miner binary is a placeholder; no stratum client, no threads, no huge pages.
-3. Warnings/unused code cleanup pending.
+```sh
+cargo run --release --bin rxminer -- --key "test key 000" hash "This is a test"
+cargo run --release --bin rxminer -- verify "test key 000" 5468697320697320612074657374
+cargo run --release --bin rxminer -- --key "test key 000" --v2 hash "This is a test"
+cargo run --release --bin rxminer -- --key "test key 000" bench 5
+```
+
+Inputs that are even-length hex are decoded as bytes; anything else is used as UTF-8 text. `--key` sets the cache key, `--v2` selects the V2 program format.
+
+## Known limitations
+
+1. **Performance**: the VM is a plain interpreter (no JIT), and light mode recomputes dataset items on the fly — about 2 H/s on a single core. Correctness work came first; a JIT is the obvious next step.
+2. **Miner**: `rxminer` is a hashing/benchmark CLI. There is no stratum client, thread pool, or huge-pages mode; `Dataset` still allocates the full 2 GiB only when asked.
 
 ## Running tests
 
