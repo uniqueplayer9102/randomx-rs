@@ -38,7 +38,7 @@ pub struct Blake2bState {
     f: [u64; 2],
     buf: [u8; BLOCKBYTES],
     buflen: usize,
-    outlen: usize,
+    _outlen: usize,
 }
 
 #[inline(always)]
@@ -94,7 +94,7 @@ impl Blake2bState {
             f: [0, 0],
             buf: [0; BLOCKBYTES],
             buflen: 0,
-            outlen,
+            _outlen: outlen,
         }
     }
 

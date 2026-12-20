@@ -13,7 +13,7 @@ pub const DATASET_SIZE_BYTES: u64 = DATASET_BASE_SIZE + DATASET_EXTRA_SIZE;
 pub const DATASET_ITEMS: u64 = DATASET_SIZE_BYTES / 64;
 pub const ITEM_SIZE: usize = 64;
 
-const SUPERScalar_MUL0: u64 = 6364136223846793005;
+const SUPERSCALAR_MUL0: u64 = 6364136223846793005;
 const ADD1: u64 = 9298411001130361340;
 const ADD2: u64 = 12065312585734608966;
 const ADD3: u64 = 9306329213124626780;
@@ -165,7 +165,7 @@ impl Cache {
     #[inline]
     pub fn dataset_item(&self, item_number: u64) -> [u64; 8] {
         let mut rl = [0u64; 8];
-        let r0 = (item_number.wrapping_add(1)).wrapping_mul(SUPERScalar_MUL0);
+        let r0 = (item_number.wrapping_add(1)).wrapping_mul(SUPERSCALAR_MUL0);
         rl[0] = r0;
         rl[1] = r0 ^ ADD1;
         rl[2] = r0 ^ ADD2;

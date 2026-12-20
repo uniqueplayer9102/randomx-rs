@@ -132,11 +132,6 @@ enum Op {
     Nop,
 }
 
-#[derive(Clone, Copy)]
-struct Decoded {
-    op: Op,
-}
-
 fn decode(program: &Program) -> Vec<Op> {
     let mut ops = Vec::with_capacity(program.size);
     let mut register_usage = [-1i32; REGISTERS_COUNT];

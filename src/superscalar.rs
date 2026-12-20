@@ -164,6 +164,7 @@ const P05: u8 = P0 | P5;
 const P015: u8 = P0 | P1 | P5;
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct MacroOp {
     size: i32,
     latency: i32,
@@ -190,6 +191,7 @@ impl MacroOp {
     }
 }
 
+#[allow(dead_code)]
 const ADD_RR: MacroOp = MacroOp::new(3, 1, P015, 0);
 const SUB_RR: MacroOp = MacroOp::new(3, 1, P015, 0);
 const XOR_RR: MacroOp = MacroOp::new(3, 1, P015, 0);
@@ -235,6 +237,7 @@ const DECODE_493: [i32; 3] = [4, 9, 3];
 const DECODE_4444: [i32; 4] = [4, 4, 4, 4];
 const DECODE_3310: [i32; 3] = [3, 3, 10];
 
+#[allow(dead_code)]
 const NORMAL_BUFFERS: [&[i32]; 4] = [&DECODE_484, &DECODE_7333, &DECODE_3733, &DECODE_493];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
