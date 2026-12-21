@@ -59,6 +59,10 @@ pub extern "C" fn randomx_get_flags() -> u32 {
     if std::is_x86_feature_detected!("avx2") {
         flags |= RANDOMX_FLAG_ARGON2_AVX2;
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("ssse3") {
+        flags |= RANDOMX_FLAG_ARGON2_SSSE3;
+    }
     if crate::hugepages::hugepages_free() > 0 {
         flags |= RANDOMX_FLAG_LARGE_PAGES;
     }
