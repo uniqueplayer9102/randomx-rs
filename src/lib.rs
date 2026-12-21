@@ -3,6 +3,7 @@ pub mod argon2;
 pub mod blake2b;
 pub mod cpu;
 pub mod dataset;
+pub mod hugepages;
 pub mod program;
 pub mod superscalar;
 pub mod vm;

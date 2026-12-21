@@ -134,6 +134,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(key: &[u8]) -> Cache {
         let mut memory = vec![0u64; CACHE_SIZE_BYTES / 8];
+        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
         argon2_fill_memory(key, &mut memory);
 
         let mut gen = Blake2Generator::new(key, 0);
@@ -194,7 +195,16 @@ pub struct Dataset {
 
 impl Dataset {
     pub fn new_empty() -> Dataset {
-        Dataset { memory: vec![0u64; (DATASET_SIZE_BYTES / 8) as usize] }
+        let memory = vec![0u64; (DATASET_SIZE_BYTES / 8) as usize];
+        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
+        Dataset { memory }
+    }
+
+    /// Allocate a 2 GiB dataset whose pages are hinted as huge pages.
+    pub fn try_new_hugepages() -> (Dataset, bool) {
+        let memory = vec![0u64; (DATASET_SIZE_BYTES / 8) as usize];
+        let advised = crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
+        (Dataset { memory }, advised)
     }
 
     /// Initialize items [start, end) (item numbers, not bytes) with `threads`
