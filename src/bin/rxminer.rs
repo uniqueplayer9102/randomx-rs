@@ -85,7 +85,7 @@ fn parse_input(arg: &str) -> Vec<u8> {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: rxminer [--key KEY] [--v2] [--threads N] [--affinity MASK] [--init-threads N] [--full] [--cache-file PATH] [--dataset-file PATH] <command> [args]");
+    eprintln!("usage: rxminer [--key KEY] [--v2] [--soft-aes] [--threads N] [--affinity MASK] [--init-threads N] [--full] [--cache-file PATH] [--dataset-file PATH] <command> [args]");
     eprintln!("commands: hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] | build-dataset [path] | stratum <host:port> <login> [password]");
     std::process::exit(2);
 }
@@ -179,6 +179,9 @@ fn main() {
                 opts.threads = args[i].parse().unwrap_or(1).max(1);
             }
             "--full" => opts.full = true,
+            "--soft-aes" => {
+                std::env::set_var("RANDOMX_RS_SOFT_AES", "1");
+            }
             "--affinity" => {
                 i += 1;
                 if i >= args.len() {
