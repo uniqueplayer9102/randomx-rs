@@ -14,6 +14,12 @@ All official RandomX test vectors pass, and the x86-64 JIT produces the same has
 - Argon2d cache initialization (256 MiB, matches reference checkpoints)
 - Dataset item generation (matches reference item hashes)
 - End-to-end hash vectors for both v1 and v2 (`hash_vectors_v1`, `hash_vectors_v2`)
+- AVX2 Argon2 fill (the reference `RANDOMX_FLAG_ARGON2_AVX2` path)
+- A C ABI matching `randomx.h` (`randomx_get_flags`, `randomx_alloc_cache`,
+  `randomx_init_cache`, `randomx_alloc_dataset`, `randomx_init_dataset`,
+  `randomx_create_vm`, `randomx_vm_set_cache`/`set_dataset`,
+  `randomx_calculate_hash*`, `randomx_calculate_commitment`), built as a
+  `cdylib` so a C program can link `-lrandomx_rs`
 
 ## Performance
 
@@ -31,9 +37,15 @@ hashes as light mode. `Vm::disable_jit` / `Vm::execute` force the interpreter,
 and the unit tests check that both paths agree bit for bit on the official
 vectors (v1 and v2). One JIT code mapping is reused per VM across `run()` calls.
 
-Huge pages are requested for the dataset and cache (`madvise(MADV_HUGEPAGE)`),
-and a cache or dataset can be saved to disk and loaded back to skip the
-Argon2 fill / 2 GiB init (`Cache::save_to_file`, `Dataset::save_to_file`).
+Huge pages are requested for the dataset and cache (`madvise(MADV_HUGEPAGE)`);
+when the kernel has a hugetlbfs pool, `hugepages::alloc_large_pages` maps
+`MAP_HUGETLB` instead. A cache or dataset can be saved to disk and loaded back
+to skip the Argon2 fill / 2 GiB init (`Cache::save_to_file`,
+`Dataset::save_to_file`).
+
+Cache init uses the AVX2 blamka kernel when the CPU has AVX2 (~0.38 s vs
+~0.87 s scalar). Set `RANDOMX_RS_NO_AVX2=1` to force the scalar path, and
+`RANDOMX_RS_SOFT_AES=1` (or `--soft-aes`) to force software AES.
 
 ## Layout
 
@@ -47,7 +59,9 @@ Argon2 fill / 2 GiB init (`Cache::save_to_file`, `Dataset::save_to_file`).
 - `src/jit.rs` — x86-64 emitter + superscalar and dataset-item JIT
 - `src/jit_vm.rs` — x86-64 JIT for the VM program loop
 - `src/miner.rs` — threaded `hash_batch` and `mine_range`
-- `src/hugepages.rs` — Linux MADV_HUGEPAGE hints
+- `src/c_api.rs` — C ABI matching `randomx.h`
+- `src/stratum.rs` — Stratum client (login/job/keepalive/submit)
+- `src/hugepages.rs` — Linux MADV_HUGEPAGE / MAP_HUGETLB helpers
 - `src/bin/rxminer.rs` — CLI
 - `tests/vectors.rs` — reference known-answer tests
 - `examples/diff_ref.rs` — dump program/ss/rng/state to diff against the C++ reference

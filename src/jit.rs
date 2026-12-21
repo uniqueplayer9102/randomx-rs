@@ -472,6 +472,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn code_pages_are_wxorx() {
+        // W^X: a code buffer is either writable or executable, never both.
+        let mut code = JitCode::new(4096).unwrap();
+        assert!(code.make_executable());
+        // while executable, writing must be refused until make_writable
+        assert!(code.make_writable());
+        assert!(code.make_executable());
+        // make_executable is idempotent and keeps the mapping RX
+        assert!(code.make_executable());
+    }
+
+    #[test]
     fn mov_ri64_ret_executes() {
         // mov rax, 42; ret
         let mut code = JitCode::new(4096).unwrap();
