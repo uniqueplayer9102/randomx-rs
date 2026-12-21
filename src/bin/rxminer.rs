@@ -19,7 +19,8 @@
 use randomx_rs::miner::{leading_zero_bits, mine_range_progress, MineProgress};
 use randomx_rs::stratum::{self, Config as StratumConfig, Shared};
 use randomx_rs::{
-    calculate_commitment, calculate_hash, Cache, Dataset, Memory, Vm, FLAG_V2,
+    calculate_commitment, calculate_hash, calculate_hash_first, calculate_hash_last,
+    calculate_hash_next, Cache, Dataset, Memory, Vm, FLAG_V2,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +30,29 @@ const DEFAULT_KEY: &[u8] = b"RandomX example key";
 
 /// Pin the current thread to the first CPU selected by `mask` (bit i => CPU i).
 /// A mask of 0 leaves the thread unpinned (the OS schedules it).
+
+/// Hash nonces [first, first+count) on one thread, batched unless disabled.
+fn hash_nonce_range(flags: u32, memory: &Memory, first: u64, count: u64, no_batch: bool) -> Vec<[u8; 32]> {
+    let mut vm = Vm::new(flags);
+    if no_batch || count == 0 {
+        let mut out = Vec::with_capacity(count as usize);
+        for n in first..first + count {
+            out.push(calculate_hash(&mut vm, memory, &n.to_le_bytes()));
+        }
+        return out;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    calculate_hash_first(&mut vm, &first.to_le_bytes());
+    let mut h = [0u8; 32];
+    for n in first + 1..first + count {
+        calculate_hash_next(&mut vm, memory, &n.to_le_bytes(), &mut h);
+        out.push(h);
+    }
+    calculate_hash_last(&mut vm, memory, &mut h);
+    out.push(h);
+    out
+}
+
 fn pin_thread(mask: u64) {
     #[cfg(target_os = "linux")]
     {
@@ -101,6 +125,8 @@ struct Options {
     affinity: u64,
     /// Threads used to fill the dataset (default: same as `--threads`).
     init_threads: usize,
+    /// Hash one input at a time instead of the batched first/next/last path.
+    no_batch: bool,
 }
 
 fn load_cache(opts: &Options) -> Cache {
@@ -158,6 +184,7 @@ fn main() {
         dataset_file: None,
         affinity: 0,
         init_threads: 0,
+        no_batch: false,
     };
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
@@ -179,6 +206,7 @@ fn main() {
                 opts.threads = args[i].parse().unwrap_or(1).max(1);
             }
             "--full" => opts.full = true,
+            "--no-batch" => opts.no_batch = true,
             "--soft-aes" => {
                 std::env::set_var("RANDOMX_RS_SOFT_AES", "1");
             }
@@ -257,13 +285,8 @@ fn main() {
             let threads = opts.threads;
             let last = if threads <= 1 {
                 pin_thread(opts.affinity);
-                let mut vm = Vm::new(opts.flags);
-                let _ = calculate_hash(&mut vm, &memory, b"warmup");
-                let mut last = [0u8; 32];
-                for n in 0..nonces {
-                    last = calculate_hash(&mut vm, &memory, &n.to_le_bytes());
-                }
-                last
+                let out = hash_nonce_range(opts.flags, &memory, 0, nonces, opts.no_batch);
+                out[out.len() - 1]
             } else {
                 let per = (nonces + threads as u64 - 1) / threads as u64;
                 let memory = &memory;
@@ -273,13 +296,11 @@ fn main() {
                             let first = w as u64 * per;
                             let count = per.min(nonces.saturating_sub(first));
                             let pin = affinity_for_worker(opts.affinity, w);
+                            let flags = opts.flags;
+                            let no_batch = opts.no_batch;
                             scope.spawn(move || {
                                 pin_thread(pin);
-                                let mut vm = Vm::new(opts.flags);
-                                let _ = calculate_hash(&mut vm, memory, b"warmup");
-                                (first..first + count)
-                                    .map(|n| calculate_hash(&mut vm, memory, &n.to_le_bytes()))
-                                    .collect::<Vec<[u8; 32]>>()
+                                hash_nonce_range(flags, memory, first, count, no_batch)
                             })
                         })
                         .collect();
