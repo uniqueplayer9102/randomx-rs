@@ -25,10 +25,11 @@ paths to native code with no external crates:
 - the 2048-iteration VM program loop (`compile_vm`).
 
 Light-mode hashing (recomputing dataset items on the fly) runs at about
-**24 H/s** on one core, up from ~1.9 H/s for the plain interpreter. Full-dataset
-mode does about **30 ms per hash** (~33 H/s). `Vm::disable_jit` / `Vm::execute`
-force the interpreter, and the unit tests check that both paths agree bit for
-bit on the official vectors (v1 and v2).
+**25 H/s** on one core, up from ~1.9 H/s for the plain interpreter. Full-dataset
+mode (2 GiB precomputed, 4-5 ms per hash, ~170 H/s) is verified to give the same
+hashes as light mode. `Vm::disable_jit` / `Vm::execute` force the interpreter,
+and the unit tests check that both paths agree bit for bit on the official
+vectors (v1 and v2). One JIT code mapping is reused per VM across `run()` calls.
 
 Huge pages are requested for the dataset and cache (`madvise(MADV_HUGEPAGE)`),
 and a cache or dataset can be saved to disk and loaded back to skip the
