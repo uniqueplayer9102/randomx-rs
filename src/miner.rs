@@ -96,3 +96,51 @@ pub fn mine_range(
     let res = winner.into_inner().unwrap();
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::Cache;
+    use std::sync::Arc;
+
+    #[test]
+    fn hash_batch_matches_sequential() {
+        let cache = Arc::new(Cache::new(b"test key 000"));
+        let memory = Memory::Light(cache);
+        let inputs: Vec<Vec<u8>> = (0..4u64).map(|i| format!("input {}", i).into_bytes()).collect();
+        let mut vm = Vm::new(0);
+        let seq: Vec<[u8; 32]> = inputs.iter().map(|i| calculate_hash(&mut vm, &memory, i)).collect();
+        let par = hash_batch(0, &memory, &inputs, 4);
+        assert_eq!(seq, par);
+        assert_eq!(par[0], crate::vm::calculate_hash(&mut Vm::new(0), &memory, b"input 0"));
+    }
+
+    #[test]
+    fn leading_zero_bits_counts() {
+        let mut h = [0u8; 32];
+        assert_eq!(leading_zero_bits(&h), 256);
+        h[0] = 0x0f;
+        assert_eq!(leading_zero_bits(&h), 4);
+        h[0] = 0x80;
+        assert_eq!(leading_zero_bits(&h), 0);
+    }
+
+    #[test]
+    fn mine_range_finds_lowest_leading_zero_nonce() {
+        let cache = Arc::new(Cache::new(b"test key 000"));
+        let memory = Memory::Light(cache);
+        // 4 leading zero bits within the first 200 nonces: brute force the same
+        // range single-threaded and check the same winning nonce comes back.
+        let found = mine_range(0, &memory, 0, 200, 4, 3).expect("a 4-bit hit should exist");
+        let mut vm = Vm::new(0);
+        let mut expect = None;
+        for n in 0..200u64 {
+            let h = calculate_hash(&mut vm, &memory, &n.to_le_bytes());
+            if leading_zero_bits(&h) >= 4 {
+                expect = Some((n, h));
+                break;
+            }
+        }
+        assert_eq!(Some(found), expect);
+    }
+}

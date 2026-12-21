@@ -979,6 +979,19 @@ mod tests {
     }
 
     #[test]
+    fn jit_buffer_is_reusable_across_runs() {
+        use crate::dataset::{Cache, Memory};
+        let cache = std::sync::Arc::new(Cache::new(b"test key 000"));
+        let memory = Memory::Light(cache);
+        let mut vm = crate::vm::Vm::new(0);
+        // three hashes in a row on the same VM: exercises the reused mapping
+        for i in 0..3u64 {
+            let h = crate::vm::calculate_hash(&mut vm, &memory, format!("input {}", i).as_bytes());
+            assert_eq!(h, crate::vm::calculate_hash(&mut crate::vm::Vm::new(0), &memory, format!("input {}", i).as_bytes()));
+        }
+    }
+
+    #[test]
     fn jit_matches_interpreter_v2() {
         use crate::dataset::{Cache, Memory};
         let cache = std::sync::Arc::new(Cache::new(b"test key 000"));
