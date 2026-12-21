@@ -81,7 +81,7 @@ impl Memory {
 
 /// Which scratchpad level (mask) a memory access uses.
 #[derive(Clone, Copy)]
-enum MemMask {
+pub(crate) enum MemMask {
     L1 = 0,
     L2 = 1,
     L3 = 2,
@@ -100,7 +100,7 @@ impl MemMask {
 
 /// Decoded instruction: pointers/indices are replaced by register indices.
 #[derive(Clone, Copy)]
-enum Op {
+pub(crate) enum Op {
     IAddRS { dst: u8, src: u8, shift: u8, imm: u64 },
     IAddM { dst: u8, src: u8, imm: i64, mask: MemMask },
     ISubR { dst: u8, src: u8, imm: u64, imm_src: bool },
@@ -132,6 +132,9 @@ enum Op {
     Nop,
 }
 
+#[allow(dead_code)]
+pub(crate) fn decode_for_test(program: &Program) -> Vec<Op> { decode(program) }
+#[allow(dead_code)]
 fn decode(program: &Program) -> Vec<Op> {
     let mut ops = Vec::with_capacity(program.size);
     let mut register_usage = [-1i32; REGISTERS_COUNT];
@@ -277,10 +280,14 @@ pub struct Vm {
     pub dataset_offset: u64,
     pub scratchpad: Box<[u8]>,
     pub program: Option<Program>,
-    ops: Vec<Op>,
+    pub(crate) ops: Vec<Op>,
     pub temp_hash: [u8; 64],
     pub ma: u32,
     pub mx: u32,
+    /// Test hook: force the interpreter path.
+    pub disable_jit: bool,
+    /// Test hook: number of iterations (default PROGRAM_ITERATIONS).
+    pub iterations: u32,
 }
 
 pub const FLAG_V2: u32 = 1 << 8;
@@ -298,6 +305,8 @@ impl Vm {
             temp_hash: [0; 64],
             ma: 0,
             mx: 0,
+            disable_jit: false,
+            iterations: PROGRAM_ITERATIONS,
         }
     }
 
@@ -323,7 +332,7 @@ impl Vm {
     }
 
     /// Generate program from the current temp_hash and initialize registers/config.
-    fn generate_and_init(&mut self) {
+    pub(crate) fn generate_and_init(&mut self) {
         let prog = Program::from_seed(&self.temp_hash, self.v2());
         let e = &prog.entropy;
         for i in 0..4 {
@@ -342,10 +351,83 @@ impl Vm {
     pub fn run(&mut self, memory: &Memory, hash: &[u8; 64]) {
         self.temp_hash = *hash;
         self.generate_and_init();
+        if !self.disable_jit && self.execute_jit(memory) {
+            return;
+        }
         self.execute(memory);
     }
 
-    fn execute(&mut self, memory: &Memory) {
+    /// Run the program through the x86-64 JIT. Returns false if the JIT is
+    /// unavailable (unsupported platform, compile failure, or a light-mode
+    /// cache without a compiled item function).
+    pub(crate) fn execute_jit(&mut self, memory: &Memory) -> bool {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = memory;
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::jit_vm::*;
+            let (dataset, item_fn, is_light) = match memory {
+                Memory::Full(ds) => (ds.memory.as_ptr() as *const u8, 0usize, 0u32),
+                Memory::Light(cache) => match &cache.item_jit {
+                    Some(j) => (cache.memory.as_ptr() as *const u8, j.as_ptr() as usize, 1u32),
+                    None => return false,
+                },
+            };
+            let code = match crate::jit_vm::compile_vm(&self.ops, &self.config, self.v2()) {
+                Some(c) => c,
+                None => return false,
+            };
+            let mut ctx = VmCtx {
+                r: [0u64; 8],
+                f: [[0u64; 2]; 4],
+                e: [[0u64; 2]; 4],
+                a: [[0u64; 2]; 4],
+                e_mask: [self.config.e_mask[0], self.config.e_mask[1]],
+                ma: self.ma,
+                mx: self.mx,
+                dataset_offset: self.dataset_offset,
+                scratchpad: self.scratchpad.as_mut_ptr(),
+                dataset,
+                item_fn,
+                is_light,
+                ic: 0,
+                sp_addr0: self.mx as u64,
+                sp_addr1: self.ma as u64,
+                read_reg: [
+                    self.config.read_reg[0] as u32,
+                    self.config.read_reg[1] as u32,
+                    self.config.read_reg[2] as u32,
+                    self.config.read_reg[3] as u32,
+                ],
+                v2: if self.v2() { 1 } else { 0 },
+            };
+            for i in 0..4 {
+                ctx.a[i][0] = self.reg.a[i].lo.to_bits();
+                ctx.a[i][1] = self.reg.a[i].hi.to_bits();
+            }
+            // Like the interpreter, CFROUND's rounding mode persists into the next
+            // run() (calculate_hash resets it once per hash).
+            let f: extern "C" fn(*mut VmCtx) = unsafe { std::mem::transmute(code.as_ptr()) };
+            f(&mut ctx as *mut VmCtx);
+            self.reg.r = ctx.r;
+            for i in 0..4 {
+                self.reg.f[i].lo = f64::from_bits(ctx.f[i][0]);
+                self.reg.f[i].hi = f64::from_bits(ctx.f[i][1]);
+                self.reg.e[i].lo = f64::from_bits(ctx.e[i][0]);
+                self.reg.e[i].hi = f64::from_bits(ctx.e[i][1]);
+                self.reg.a[i].lo = f64::from_bits(ctx.a[i][0]);
+                self.reg.a[i].hi = f64::from_bits(ctx.a[i][1]);
+            }
+            self.ma = ctx.ma;
+            self.mx = ctx.mx;
+            true
+        }
+    }
+
+    pub(crate) fn execute(&mut self, memory: &Memory) {
         // The reference builds a fresh NativeRegisterFile per run(): integer and
         // float registers start at zero, only the group-A registers carry over
         // from `reg.a` (set by generate_and_init).
@@ -364,7 +446,7 @@ impl Vm {
         let mut sp_addr0 = mx as u64;
         let mut sp_addr1 = ma as u64;
 
-        for _ic in 0..PROGRAM_ITERATIONS {
+        for _ic in 0..self.iterations {
             let sp_mix = reg.r[config.read_reg[0]] ^ reg.r[config.read_reg[1]];
             sp_addr0 ^= sp_mix;
             sp_addr0 &= SCRATCHPAD_L3_MASK64;

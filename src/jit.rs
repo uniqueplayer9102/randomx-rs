@@ -6,10 +6,6 @@
 
 #![cfg(target_arch = "x86_64")]
 
-use crate::aes::Block;
-use crate::dataset::{Cache, Memory, ITEM_SIZE};
-use crate::program::*;
-
 // ---------------------------------------------------------------------------
 // Executable memory
 // ---------------------------------------------------------------------------
@@ -122,11 +118,6 @@ impl Drop for JitCode {
 //   f[4]  : 64..128   (2 doubles each)
 //   e[4]  : 128..192
 //   a[4]  : 192..256
-const OFF_R: u32 = 0;
-const OFF_F: u32 = 64;
-const OFF_E: u32 = 128;
-const OFF_A: u32 = 192;
-const RF_SIZE: u32 = 256;
 
 // x86 encodings for the 8 RandomX integer registers r8..r15 (low 3 bits 0..7 with REX.B/R).
 const REG_R: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
@@ -197,6 +188,7 @@ fn imul_rr(c: &mut JitCode, dst: u8, src: u8) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn imul_ri32(c: &mut JitCode, dst: u8, src: u8, imm: i32) {
     c.emit8(rex(true, dst, 0, src));
     c.emit(&[0x69]);
@@ -206,6 +198,7 @@ fn imul_ri32(c: &mut JitCode, dst: u8, src: u8, imm: i32) {
 
 /// `imul r64, r/m64` (2-operand form with memory source).
 #[inline]
+#[allow(dead_code)]
 fn imul_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
     c.emit8(rex(true, dst, 0, base));
     c.emit(&[0x0f, 0xaf]);
@@ -218,11 +211,13 @@ fn imul_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn add_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
     emit_rm(c, true, &[0x03], dst, base, disp);
 }
 
 #[inline]
+#[allow(dead_code)]
 fn sub_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
     emit_rm(c, true, &[0x2b], dst, base, disp);
 }
@@ -289,6 +284,7 @@ fn ror_i8(c: &mut JitCode, dst: u8, imm: u8) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn rol_i8(c: &mut JitCode, dst: u8, imm: u8) {
     c.emit8(rex(true, 0, 0, dst));
     c.emit8(0xc1);
@@ -297,6 +293,7 @@ fn rol_i8(c: &mut JitCode, dst: u8, imm: u8) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn ror_cl(c: &mut JitCode, dst: u8) {
     c.emit8(rex(true, 0, 0, dst));
     c.emit8(0xd3);
@@ -304,6 +301,7 @@ fn ror_cl(c: &mut JitCode, dst: u8) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn rol_cl(c: &mut JitCode, dst: u8) {
     c.emit8(rex(true, 0, 0, dst));
     c.emit8(0xd3);
@@ -311,6 +309,7 @@ fn rol_cl(c: &mut JitCode, dst: u8) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn neg_r(c: &mut JitCode, dst: u8) {
     c.emit8(rex(true, 0, 0, dst));
     c.emit8(0xf7);
@@ -318,6 +317,7 @@ fn neg_r(c: &mut JitCode, dst: u8) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn xchg_rr(c: &mut JitCode, a: u8, b: u8) {
     // MOV + MOV twice is simpler than the encoding rules for 90+rd with REX.
     mov_rr(c, 0, a); // rax = a
@@ -365,6 +365,7 @@ fn lea_sib(c: &mut JitCode, dst: u8, base: u8, index: u8, scale: u8, disp: i32) 
 }
 
 #[inline]
+#[allow(dead_code)]
 fn lea_disp(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
     c.emit8(rex(true, dst, 0, base));
     c.emit8(0x8d);
@@ -388,6 +389,7 @@ fn ret(c: &mut JitCode) {
 
 /// `two_byte_op xmm_dst, xmm_src` with the standard 0F prefix.
 #[inline]
+#[allow(dead_code)]
 fn sse_rr(c: &mut JitCode, opcode: u8, dst: u8, src: u8) {
     let r = if dst >= 8 { 1 } else { 0 };
     let b = if src >= 8 { 1 } else { 0 };
@@ -399,6 +401,7 @@ fn sse_rr(c: &mut JitCode, opcode: u8, dst: u8, src: u8) {
 
 /// `cvtdq2pd xmm, qword ptr [base + disp]`
 #[inline]
+#[allow(dead_code)]
 fn cvtdq2pd_m(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
     let r = if dst >= 8 { 1 } else { 0 };
     let b = if base >= 8 { 1 } else { 0 };
@@ -417,11 +420,13 @@ fn cvtdq2pd_m(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn cvtpd_rr(c: &mut JitCode, opcode: u8, dst: u8, src: u8) {
     sse_rr(c, opcode, dst, src);
 }
 
 #[inline]
+#[allow(dead_code)]
 fn movapd_load(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
     let r = if dst >= 8 { 1 } else { 0 };
     let b = if base >= 8 { 1 } else { 0 };
@@ -437,6 +442,7 @@ fn movapd_load(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn movapd_store(c: &mut JitCode, base: u8, disp: i32, src: u8) {
     let r = if src >= 8 { 1 } else { 0 };
     let b = if base >= 8 { 1 } else { 0 };

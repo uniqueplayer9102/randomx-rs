@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod dataset;
 pub mod hugepages;
 pub mod jit;
+pub mod jit_vm;
 pub mod miner;
 pub mod program;
 pub mod superscalar;
