@@ -46,6 +46,16 @@ impl JitCode {
     pub fn pos(&self) -> usize {
         self.pos
     }
+    /// Total capacity of the code buffer in bytes.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// Rewind the write cursor so the buffer can be refilled.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
 
     #[inline]
     pub fn emit(&mut self, bytes: &[u8]) {

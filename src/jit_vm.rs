@@ -669,45 +669,63 @@ pub(crate) fn compile_vm(ops: &[Op], config: &ProgramConfig, v2: bool) -> Option
     compile_vm_n(ops, config, v2, ITERATIONS)
 }
 
+/// Compile into an existing buffer (must be writable and large enough).
+/// Returns false if it does not fit.
+pub(crate) fn compile_vm_into(ops: &[Op], config: &ProgramConfig, v2: bool, buf: &mut JitCode) -> bool {
+    buf.reset();
+    match compile_vm_body(ops, config, v2, ITERATIONS, buf) {
+        Some(()) => true,
+        None => false,
+    }
+}
+
 pub(crate) fn compile_vm_n(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32) -> Option<JitCode> {
     compile_vm_inner(ops, config, v2, iterations)
 }
 
 fn compile_vm_inner(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32) -> Option<JitCode> {
     let mut c = JitCode::new(ops.len() * 120 + 32 * 1024)?;
+    compile_vm_body(ops, config, v2, iterations, &mut c)?;
+    Some(c)
+}
+
+/// Emit the loop into `c` (the buffer must be writable). Returns None if the
+/// code does not fit or a fixup is out of range.
+fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32, c: &mut JitCode) -> Option<()> {
+    let c = c;
     let mut fixups: Vec<Fixup> = Vec::new();
 
     // Prologue: save callee-saved regs, then allocate the 456-byte frame so
     // [rsp] is CFROUND scratch and rsp % 16 == 0 before calls.
-    push_r(&mut c, RBX);
-    push_r(&mut c, RBP);
-    push_r(&mut c, 12);
-    push_r(&mut c, 13);
-    push_r(&mut c, 14);
-    push_r(&mut c, 15);
+    push_r(c, RBX);
+    push_r(c, RBP);
+    push_r(c, 12);
+    push_r(c, 13);
+    push_r(c, 14);
+    push_r(c, 15);
     c.emit8(0x48); c.emit8(0x81); c.emit8(0xec); c.emit32(456);
 
-    mov_rr(&mut c, RBX, RDI); // rbx = ctx
-    mov_rm(&mut c, RSI, RBX, OFF_SCRATCHPAD);
-    mov_rm(&mut c, RBP, RBX, OFF_SP0); // sp_addr0
-    mov_rm(&mut c, RDI, RBX, OFF_SP1); // sp_addr1
+    mov_rr(c, RBX, RDI); // rbx = ctx
+    mov_rm(c, RSI, RBX, OFF_SCRATCHPAD);
+    mov_rm(c, RBP, RBX, OFF_SP0); // sp_addr0
+    mov_rm(c, RDI, RBX, OFF_SP1); // sp_addr1
 
     // zero integer regs, zero xmm0..7, load xmm8..11 = a, masks
-    for r in 8u8..16 { xor_rr(&mut c, r, r); }
-    for x in 0..8u8 { pxor(&mut c, x, x); }
+    for r in 8u8..16 { xor_rr(c, r, r); }
+    for x in 0..8u8 { pxor(c, x, x); }
     for i in 0..4u8 {
-        movapd_load(&mut c, 8 + i, RBX, OFF_A + (i as i32) * 16);
+        movapd_load(c, 8 + i, RBX, OFF_A + (i as i32) * 16);
     }
-    mov_ri(&mut c, RAX, DYNAMIC_MANTISSA_MASK);
-    movq_gpr_xmm(&mut c, XMM_MANT, RAX);
-    punpcklqdq(&mut c, XMM_MANT, XMM_MANT);
-    movdqu_load(&mut c, XMM_EMASK, RBX, OFF_EMASK);
-    mov_ri(&mut c, RAX, 0x80F0000000000000u64);
-    movq_gpr_xmm(&mut c, XMM_SCALE, RAX);
-    punpcklqdq(&mut c, XMM_SCALE, XMM_SCALE);
+    mov_ri(c, RAX, DYNAMIC_MANTISSA_MASK);
+    movq_gpr_xmm(c, XMM_MANT, RAX);
+    punpcklqdq(c, XMM_MANT, XMM_MANT);
+    movdqu_load(c, XMM_EMASK, RBX, OFF_EMASK);
+    mov_ri(c, RAX, 0x80F0000000000000u64);
+    movq_gpr_xmm(c, XMM_SCALE, RAX);
+    punpcklqdq(c, XMM_SCALE, XMM_SCALE);
 
-    mov32_ri(&mut c, RAX, 0);
-    mov32_mr(&mut c, RBX, OFF_IC, RAX);
+    mov32_ri(c, RAX, 0);
+    mov32_mr(c, RBX, OFF_IC, RAX);
 
     let loop_start = c.pos();
 
@@ -717,130 +735,130 @@ fn compile_vm_inner(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u3
     let rd1 = config.read_reg[1] & 7;
     let rd2 = config.read_reg[2] & 7;
     let rd3 = config.read_reg[3] & 7;
-    mov_rr(&mut c, RAX, rr(rd0 as u8));
-    xor_rr(&mut c, RAX, rr(rd1 as u8));
+    mov_rr(c, RAX, rr(rd0 as u8));
+    xor_rr(c, RAX, rr(rd1 as u8));
     // sp_addr0 ^= sp_mix ; &= L3_MASK64
-    xor_rr(&mut c, RBP, RAX);
-    mov_rr(&mut c, RCX, RBP);
-    and_imm64(&mut c, RCX, SCRATCHPAD_L3_MASK64);
-    mov_rr(&mut c, RBP, RCX);
+    xor_rr(c, RBP, RAX);
+    mov_rr(c, RCX, RBP);
+    and_imm64(c, RCX, SCRATCHPAD_L3_MASK64);
+    mov_rr(c, RBP, RCX);
     // sp_addr1 ^= sp_mix >> 32 ; &= L3_MASK64
-    mov_rr(&mut c, RDX, RAX);
-    shr_i(&mut c, RDX, 32);
-    xor_rr(&mut c, RDI, RDX);
-    mov_rr(&mut c, RCX, RDI);
-    and_imm64(&mut c, RCX, SCRATCHPAD_L3_MASK64);
-    mov_rr(&mut c, RDI, RCX);
+    mov_rr(c, RDX, RAX);
+    shr_i(c, RDX, 32);
+    xor_rr(c, RDI, RDX);
+    mov_rr(c, RCX, RDI);
+    and_imm64(c, RCX, SCRATCHPAD_L3_MASK64);
+    mov_rr(c, RDI, RCX);
     // r ^= sp[sp_addr0 + 8*i]
-    lea_sib(&mut c, RCX, RSI, RBP, 1, 0);
+    lea_sib(c, RCX, RSI, RBP, 1, 0);
     for i in 0..8u8 {
-        xor_rm(&mut c, rr(i), RCX, (i as i32) * 8);
+        xor_rm(c, rr(i), RCX, (i as i32) * 8);
     }
     // f[i] = cvtdq2pd(sp[sp_addr1 + 8*i])
-    lea_sib(&mut c, RCX, RSI, RDI, 1, 0);
+    lea_sib(c, RCX, RSI, RDI, 1, 0);
     for i in 0..4u8 {
-        cvtdq2pd_m(&mut c, i, RCX, (i as i32) * 8);
+        cvtdq2pd_m(c, i, RCX, (i as i32) * 8);
     }
     // e[i] = and(cvtdq2pd(sp[sp_addr1 + 32 + 8*i]), mask) | emask
     for i in 0..4u8 {
-        cvtdq2pd_m(&mut c, 4 + i, RCX, 32 + (i as i32) * 8);
-        andpd(&mut c, 4 + i, XMM_MANT);
-        orpd(&mut c, 4 + i, XMM_EMASK);
+        cvtdq2pd_m(c, 4 + i, RCX, 32 + (i as i32) * 8);
+        andpd(c, 4 + i, XMM_MANT);
+        orpd(c, 4 + i, XMM_EMASK);
     }
 
     // remember instruction offsets for CBRANCH targets
     let mut offsets: Vec<usize> = Vec::with_capacity(ops.len() + 1);
     for op in ops.iter() {
         offsets.push(c.pos());
-        emit_vm_op(&mut c, op, v2, &mut fixups);
+        emit_vm_op(c, op, v2, &mut fixups);
     }
     let tail_pos = c.pos();
     offsets.push(tail_pos);
 
     // ---- end of iteration --------------------------------------------------
     // read_ptr = dataset_offset + (ma & CACHE_LINE_ALIGN_MASK)  (ma BEFORE update)
-    mov32_rm(&mut c, RAX, RBX, OFF_MA);
-    mov_rr(&mut c, RDX, RAX);
-    and_imm64(&mut c, RDX, CACHE_LINE_ALIGN_MASK);
-    mov_rm(&mut c, RCX, RBX, OFF_DATASET_OFFSET);
-    add_rr(&mut c, RDX, RCX);
-    mov_mr(&mut c, RSP, 128, RDX); // save read_ptr
+    mov32_rm(c, RAX, RBX, OFF_MA);
+    mov_rr(c, RDX, RAX);
+    and_imm64(c, RDX, CACHE_LINE_ALIGN_MASK);
+    mov_rm(c, RCX, RBX, OFF_DATASET_OFFSET);
+    add_rr(c, RDX, RCX);
+    mov_mr(c, RSP, 128, RDX); // save read_ptr
 
     // mix = (r[read2] ^ r[read3]) low 32 bits
-    mov_rr(&mut c, RCX, rr(rd2 as u8));
-    xor32_rr(&mut c, RCX, rr(rd3 as u8));
+    mov_rr(c, RCX, rr(rd2 as u8));
+    xor32_rr(c, RCX, rr(rd3 as u8));
 
     // update ma (v2) or mx (v1), then prefetch dataset + offset + (x & mask)
     if v2 {
-        xor32_rr(&mut c, RAX, RCX);
-        mov32_mr(&mut c, RBX, OFF_MA, RAX);
-        mov_rr(&mut c, RDX, RAX);
+        xor32_rr(c, RAX, RCX);
+        mov32_mr(c, RBX, OFF_MA, RAX);
+        mov_rr(c, RDX, RAX);
     } else {
-        mov32_rm(&mut c, RDX, RBX, OFF_MX);
-        xor32_rr(&mut c, RDX, RCX);
-        mov32_mr(&mut c, RBX, OFF_MX, RDX);
+        mov32_rm(c, RDX, RBX, OFF_MX);
+        xor32_rr(c, RDX, RCX);
+        mov32_mr(c, RBX, OFF_MX, RDX);
     }
-    and_imm64(&mut c, RDX, CACHE_LINE_ALIGN_MASK);
-    mov_rm(&mut c, RCX, RBX, OFF_DATASET_OFFSET);
-    add_rr(&mut c, RDX, RCX);
-    mov_rm(&mut c, RCX, RBX, OFF_DATASET);
-    add_rr(&mut c, RDX, RCX);
+    and_imm64(c, RDX, CACHE_LINE_ALIGN_MASK);
+    mov_rm(c, RCX, RBX, OFF_DATASET_OFFSET);
+    add_rr(c, RDX, RCX);
+    mov_rm(c, RCX, RBX, OFF_DATASET);
+    add_rr(c, RDX, RCX);
     // prefetchnta [rdx] : 0F 18 /0
     c.emit(&[0x0f, 0x18, 0x02]);
 
     // dataset read: xor item at read_ptr into r[0..7]
-    mov32_rm(&mut c, RAX, RBX, OFF_IS_LIGHT);
-    test_ri(&mut c, RAX, 1);
+    mov32_rm(c, RAX, RBX, OFF_IS_LIGHT);
+    test_ri(c, RAX, 1);
     c.emit8(0x0f); c.emit8(0x85); // jnz -> light mode
     let jz_light_at = c.pos();
     c.emit32(0);
     // full mode
-    mov_rm(&mut c, RCX, RSP, 128);
-    mov_rm(&mut c, RDX, RBX, OFF_DATASET);
-    add_rr(&mut c, RCX, RDX);
+    mov_rm(c, RCX, RSP, 128);
+    mov_rm(c, RDX, RBX, OFF_DATASET);
+    add_rr(c, RCX, RDX);
     for i in 0..8u8 {
-        xor_rm(&mut c, rr(i), RCX, (i as i32) * 8);
+        xor_rm(c, rr(i), RCX, (i as i32) * 8);
     }
     c.emit8(0xe9);
     let jmp_after_read = c.pos();
     c.emit32(0);
     // light mode
     let light_at = c.pos();
-    push_r(&mut c, 8);
-    push_r(&mut c, 9);
-    push_r(&mut c, 10);
-    push_r(&mut c, 11);
-    push_r(&mut c, RDI); // sp_addr1 must survive the call
-    push_r(&mut c, RSI); // scratchpad base must survive the call
-    mov_rm(&mut c, RDI, RSP, 128 + 48);
-    shr_i(&mut c, RDI, 6);
-    lea_disp(&mut c, RSI, RSP, TMP_ITEM + 48);
-    mov_rm(&mut c, RDX, RBX, OFF_DATASET);
-    mov_rm(&mut c, RAX, RBX, OFF_ITEM_FN);
-    call_rax(&mut c);
-    pop_r(&mut c, RSI);
-    pop_r(&mut c, RDI);
-    pop_r(&mut c, 11);
-    pop_r(&mut c, 10);
-    pop_r(&mut c, 9);
-    pop_r(&mut c, 8);
+    push_r(c, 8);
+    push_r(c, 9);
+    push_r(c, 10);
+    push_r(c, 11);
+    push_r(c, RDI); // sp_addr1 must survive the call
+    push_r(c, RSI); // scratchpad base must survive the call
+    mov_rm(c, RDI, RSP, 128 + 48);
+    shr_i(c, RDI, 6);
+    lea_disp(c, RSI, RSP, TMP_ITEM + 48);
+    mov_rm(c, RDX, RBX, OFF_DATASET);
+    mov_rm(c, RAX, RBX, OFF_ITEM_FN);
+    call_rax(c);
+    pop_r(c, RSI);
+    pop_r(c, RDI);
+    pop_r(c, 11);
+    pop_r(c, 10);
+    pop_r(c, 9);
+    pop_r(c, 8);
     for i in 0..8u8 {
-        xor_rm(&mut c, rr(i), RSP, TMP_ITEM + (i as i32) * 8);
+        xor_rm(c, rr(i), RSP, TMP_ITEM + (i as i32) * 8);
     }
     let after_read = c.pos();
-    patch_rel32(&mut c, jz_light_at, light_at);
-    patch_rel32(&mut c, jmp_after_read, after_read);
+    patch_rel32(c, jz_light_at, light_at);
+    patch_rel32(c, jmp_after_read, after_read);
 
     // swap ma and mx
-    mov32_rm(&mut c, RAX, RBX, OFF_MA);
-    mov32_rm(&mut c, RCX, RBX, OFF_MX);
-    mov32_mr(&mut c, RBX, OFF_MA, RCX);
-    mov32_mr(&mut c, RBX, OFF_MX, RAX);
+    mov32_rm(c, RAX, RBX, OFF_MA);
+    mov32_rm(c, RCX, RBX, OFF_MX);
+    mov32_mr(c, RBX, OFF_MA, RCX);
+    mov32_mr(c, RBX, OFF_MX, RAX);
 
     // store r[0..7] at scratchpad + sp_addr1
-    lea_sib(&mut c, RCX, RSI, RDI, 1, 0);
+    lea_sib(c, RCX, RSI, RDI, 1, 0);
     for i in 0..8u8 {
-        mov_mr(&mut c, RCX, (i as i32) * 8, rr(i));
+        mov_mr(c, RCX, (i as i32) * 8, rr(i));
     }
 
     // mix F with E
@@ -848,67 +866,64 @@ fn compile_vm_inner(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u3
         // for i in 0..4 { f0 = aesenc(f0, e[i]); f1 = aesdec(f1, e[i]);
         //                 f2 = aesenc(f2, e[i]); f3 = aesdec(f3, e[i]); }
         for i in 0..4u8 {
-            aes_round(&mut c, 0xdc, 0, 4 + i);
-            aes_round(&mut c, 0xde, 1, 4 + i);
-            aes_round(&mut c, 0xdc, 2, 4 + i);
-            aes_round(&mut c, 0xde, 3, 4 + i);
+            aes_round(c, 0xdc, 0, 4 + i);
+            aes_round(c, 0xde, 1, 4 + i);
+            aes_round(c, 0xdc, 2, 4 + i);
+            aes_round(c, 0xde, 3, 4 + i);
         }
     } else {
         for i in 0..4u8 {
-            xorpd(&mut c, i, 4 + i);
+            xorpd(c, i, 4 + i);
         }
     }
     // store f[0..3] at scratchpad + sp_addr0
-    lea_sib(&mut c, RCX, RSI, RBP, 1, 0);
+    lea_sib(c, RCX, RSI, RBP, 1, 0);
     for i in 0..4u8 {
-        movdqu_store(&mut c, RCX, (i as i32) * 16, i);
+        movdqu_store(c, RCX, (i as i32) * 16, i);
     }
 
     // sp_addr0 = 0, sp_addr1 = 0
-    xor_rr(&mut c, RBP, RBP);
-    xor_rr(&mut c, RDI, RDI);
+    xor_rr(c, RBP, RBP);
+    xor_rr(c, RDI, RDI);
 
     // ic += 1; if (ic < 2048) goto loop_start
-    mov32_rm(&mut c, RAX, RBX, OFF_IC);
-    add_ri(&mut c, RAX, 1);
-    mov32_mr(&mut c, RBX, OFF_IC, RAX);
-    cmp32_ri(&mut c, RAX, iterations as i32);
+    mov32_rm(c, RAX, RBX, OFF_IC);
+    add_ri(c, RAX, 1);
+    mov32_mr(c, RBX, OFF_IC, RAX);
+    cmp32_ri(c, RAX, iterations as i32);
     c.emit8(0x0f); c.emit8(0x8c);
     let back_at = c.pos();
     c.emit32(0);
-    patch_rel32(&mut c, back_at, loop_start);
+    patch_rel32(c, back_at, loop_start);
 
     // save sp_addr0/1 and state back into ctx
-    mov_mr(&mut c, RBX, OFF_SP0, RBP);
-    mov_mr(&mut c, RBX, OFF_SP1, RDI);
+    mov_mr(c, RBX, OFF_SP0, RBP);
+    mov_mr(c, RBX, OFF_SP1, RDI);
     for i in 0..8u8 {
-        mov_mr(&mut c, RBX, OFF_R + (i as i32) * 8, rr(i));
+        mov_mr(c, RBX, OFF_R + (i as i32) * 8, rr(i));
     }
     for i in 0..4u8 {
-        movapd_store(&mut c, RBX, OFF_F + (i as i32) * 16, i);
-        movapd_store(&mut c, RBX, OFF_E + (i as i32) * 16, 4 + i);
-        movapd_store(&mut c, RBX, OFF_A + (i as i32) * 16, 8 + i);
+        movapd_store(c, RBX, OFF_F + (i as i32) * 16, i);
+        movapd_store(c, RBX, OFF_E + (i as i32) * 16, 4 + i);
+        movapd_store(c, RBX, OFF_A + (i as i32) * 16, 8 + i);
     }
 
     // epilogue
     c.emit8(0x48); c.emit8(0x81); c.emit8(0xc4); c.emit32(456); // add rsp, 456
-    pop_r(&mut c, 15);
-    pop_r(&mut c, 14);
-    pop_r(&mut c, 13);
-    pop_r(&mut c, 12);
-    pop_r(&mut c, RBP);
-    pop_r(&mut c, RBX);
-    ret(&mut c);
+    pop_r(c, 15);
+    pop_r(c, 14);
+    pop_r(c, 13);
+    pop_r(c, 12);
+    pop_r(c, RBP);
+    pop_r(c, RBX);
+    ret(c);
 
     // ---- patch fixups -----------------------------------------------------
     for f in &fixups {
         let target = offsets[f.target.min(offsets.len() - 1)];
-        patch_rel32(&mut c, f.at, target);
+        patch_rel32(c, f.at, target);
     }
-    if !c.make_executable() {
-        return None;
-    }
-    Some(c)
+    Some(())
 }
 
 fn aes_round(c: &mut JitCode, op: u8, dst: u8, src: u8) {
@@ -977,3 +992,5 @@ mod tests {
         assert_eq!(crate::hex(&hb), "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f");
     }
 }
+
+

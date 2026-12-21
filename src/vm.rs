@@ -288,6 +288,8 @@ pub struct Vm {
     pub disable_jit: bool,
     /// Test hook: number of iterations (default PROGRAM_ITERATIONS).
     pub iterations: u32,
+    /// Reusable JIT code buffer (one mapping per VM, flipped RW->RX per run).
+    jit_buf: Option<crate::jit::JitCode>,
 }
 
 pub const FLAG_V2: u32 = 1 << 8;
@@ -307,6 +309,7 @@ impl Vm {
             mx: 0,
             disable_jit: false,
             iterations: PROGRAM_ITERATIONS,
+            jit_buf: None,
         }
     }
 
@@ -376,10 +379,28 @@ impl Vm {
                     None => return false,
                 },
             };
-            let code = match crate::jit_vm::compile_vm(&self.ops, &self.config, self.v2()) {
-                Some(c) => c,
+            // Reuse one mapping per VM: one mmap for the whole life of the VM,
+            // one RW->RX flip per run instead of a fresh mmap/mprotect/munmap.
+            let v2 = self.v2();
+            let needed = self.ops.len() * 120 + 32 * 1024;
+            if self.jit_buf.as_ref().map_or(true, |b| b.len() < needed) {
+                self.jit_buf = crate::jit::JitCode::new(needed);
+            }
+            let mut buf = match self.jit_buf.take() {
+                Some(b) => b,
                 None => return false,
             };
+            let ok = buf.make_writable()
+                && crate::jit_vm::compile_vm_into(&self.ops, &self.config, v2, &mut buf)
+                && buf.make_executable();
+            if !ok {
+                // keep the (possibly writable) buffer around so the next call can retry
+                let _ = buf.make_executable();
+                self.jit_buf = Some(buf);
+                return false;
+            }
+            let code_ptr = buf.as_ptr();
+            self.jit_buf = Some(buf);
             let mut ctx = VmCtx {
                 r: [0u64; 8],
                 f: [[0u64; 2]; 4],
@@ -402,7 +423,7 @@ impl Vm {
                     self.config.read_reg[2] as u32,
                     self.config.read_reg[3] as u32,
                 ],
-                v2: if self.v2() { 1 } else { 0 },
+                v2: if v2 { 1 } else { 0 },
             };
             for i in 0..4 {
                 ctx.a[i][0] = self.reg.a[i].lo.to_bits();
@@ -410,7 +431,7 @@ impl Vm {
             }
             // Like the interpreter, CFROUND's rounding mode persists into the next
             // run() (calculate_hash resets it once per hash).
-            let f: extern "C" fn(*mut VmCtx) = unsafe { std::mem::transmute(code.as_ptr()) };
+            let f: extern "C" fn(*mut VmCtx) = unsafe { std::mem::transmute(code_ptr) };
             f(&mut ctx as *mut VmCtx);
             self.reg.r = ctx.r;
             for i in 0..4 {
