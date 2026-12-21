@@ -1008,5 +1008,3 @@ mod tests {
         assert_eq!(crate::hex(&hb), "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f");
     }
 }
-
-
