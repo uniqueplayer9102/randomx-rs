@@ -370,6 +370,28 @@ impl Dataset {
         let idx = (item_number as usize) * 8;
         &self.memory[idx..idx + 8]
     }
+
+    /// Write the raw 2 GiB dataset to a file (no header: it is just the memory
+    /// image, one 64-byte item after another).
+    pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(self.memory.as_ptr().cast(), self.memory.len() * 8) };
+        file.write_all(bytes)?;
+        file.flush()
+    }
+
+    /// Load a dataset previously saved by `save_to_file`.
+    pub fn load_from_file(path: &std::path::Path) -> std::io::Result<Dataset> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let words = (DATASET_SIZE_BYTES / 8) as usize;
+        let mut memory = vec![0u64; words];
+        let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), words * 8) };
+        file.read_exact(bytes)?;
+        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
+        Ok(Dataset { memory })
+    }
 }
 
 #[derive(Clone)]

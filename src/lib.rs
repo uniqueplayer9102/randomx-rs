@@ -4,6 +4,7 @@ pub mod blake2b;
 pub mod cpu;
 pub mod dataset;
 pub mod hugepages;
+pub mod miner;
 pub mod program;
 pub mod superscalar;
 pub mod vm;

@@ -1,16 +1,26 @@
 //! rxminer: small RandomX CLI for this pure-Rust implementation.
 //!
 //! Subcommands:
-//!   hash   <hex-or-text>       hash one input (light mode)
+//!   hash   <hex-or-text>       hash one input
 //!   verify <key> <hex-or-text> hash with an explicit cache key
 //!   commit <hex-or-text>       print the hash and its commitment
-//!   bench  [nonces]            measure light-mode hash rate
+//!   bench  [nonces]            measure hash rate
 //!   mine   [bits] [max_nonce]  search for a nonce with N leading zero bits
 //!
-//! Options: --key <key> (cache key, default "RandomX example key"),
-//!          --v2 (select the V2 program format), --threads N (bench workers).
+//! Options:
+//!   --key <key>        cache key (default "RandomX example key")
+//!   --v2               use the V2 program format
+//!   --threads N        worker threads (bench/mine)
+//!   --full             build the 2 GiB dataset instead of light mode
+//!   --cache-file P     load/save the 256 MiB cache at P
+//!   --dataset-file P   load a dataset written by `build-dataset`
+//!   build-dataset [threads] [path]  initialize and save the dataset
 
-use randomx_rs::{calculate_commitment, calculate_hash, Cache, Memory, Vm, FLAG_V2};
+use randomx_rs::miner::{leading_zero_bits, mine_range};
+use randomx_rs::{
+    calculate_commitment, calculate_hash, Cache, Dataset, Memory, Vm, FLAG_V2,
+};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,15 +39,73 @@ fn parse_input(arg: &str) -> Vec<u8> {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: rxminer [--key KEY] [--v2] <hash|verify|commit|bench> [args]");
+    eprintln!("usage: rxminer [--key KEY] [--v2] [--threads N] [--full] [--cache-file PATH] <command> [args]");
+    eprintln!("commands: hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] | build-dataset [threads] [path]");
     std::process::exit(2);
+}
+
+struct Options {
+    key: Vec<u8>,
+    flags: u32,
+    threads: usize,
+    full: bool,
+    cache_file: Option<PathBuf>,
+    dataset_file: Option<PathBuf>,
+}
+
+fn load_cache(opts: &Options) -> Cache {
+    if let Some(path) = &opts.cache_file {
+        if let Some(cache) = Cache::load_from_file(&opts.key, path) {
+            return cache;
+        }
+    }
+    let cache = Cache::new(&opts.key);
+    if let Some(path) = &opts.cache_file {
+        if let Err(e) = cache.save_to_file(path) {
+            eprintln!("warning: could not save cache to {}: {}", path.display(), e);
+        }
+    }
+    cache
+}
+
+fn build_memory(opts: &Options) -> Memory {
+    if let Some(path) = &opts.dataset_file {
+        return match Dataset::load_from_file(path) {
+            Ok(ds) => Memory::Full(Arc::new(ds)),
+            Err(e) => {
+                eprintln!("warning: could not load dataset {}: {}", path.display(), e);
+                std::process::exit(1);
+            }
+        };
+    }
+    if opts.full {
+        let cache = Arc::new(load_cache(opts));
+        let t = Instant::now();
+        let (mut dataset, _) = Dataset::try_new_hugepages();
+        let items = randomx_rs::dataset::DATASET_ITEMS;
+        dataset.init_range_parallel(&cache, 0, items, opts.threads);
+        eprintln!(
+            "dataset ready: {} items in {:.1}s ({} threads)",
+            items,
+            t.elapsed().as_secs_f64(),
+            opts.threads
+        );
+        Memory::Full(Arc::new(dataset))
+    } else {
+        Memory::Light(Arc::new(load_cache(opts)))
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut key: Vec<u8> = DEFAULT_KEY.to_vec();
-    let mut flags: u32 = 0;
-    let mut threads: usize = 1;
+    let mut opts = Options {
+        key: DEFAULT_KEY.to_vec(),
+        flags: 0,
+        threads: 1,
+        full: false,
+        cache_file: None,
+        dataset_file: None,
+    };
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -47,15 +115,30 @@ fn main() {
                 if i >= args.len() {
                     usage();
                 }
-                key = args[i].clone().into_bytes();
+                opts.key = args[i].clone().into_bytes();
             }
-            "--v2" => flags |= FLAG_V2,
+            "--v2" => opts.flags |= FLAG_V2,
             "--threads" => {
                 i += 1;
                 if i >= args.len() {
                     usage();
                 }
-                threads = args[i].parse().unwrap_or(1).max(1);
+                opts.threads = args[i].parse().unwrap_or(1).max(1);
+            }
+            "--full" => opts.full = true,
+            "--cache-file" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.cache_file = Some(PathBuf::from(&args[i]));
+            }
+            "--dataset-file" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.dataset_file = Some(PathBuf::from(&args[i]));
             }
             "-h" | "--help" => usage(),
             other => rest.push(other.to_string()),
@@ -72,10 +155,8 @@ fn main() {
                 usage();
             }
             let input = parse_input(&rest[1]);
-            let cache = Arc::new(Cache::new(&key));
-            let memory = Memory::Light(cache);
-            let mut vm = Vm::new(flags);
-            let h = calculate_hash(&mut vm, &memory, &input);
+            let memory = build_memory(&opts);
+            let h = calculate_hash(&mut Vm::new(opts.flags), &memory, &input);
             println!("{}", randomx_rs::hex(&h));
         }
         "verify" => {
@@ -83,10 +164,9 @@ fn main() {
                 usage();
             }
             let input = parse_input(&rest[2]);
-            let cache = Arc::new(Cache::new(rest[1].as_bytes()));
-            let memory = Memory::Light(cache);
-            let mut vm = Vm::new(flags);
-            let h = calculate_hash(&mut vm, &memory, &input);
+            opts.key = rest[1].clone().into_bytes();
+            let memory = build_memory(&opts);
+            let h = calculate_hash(&mut Vm::new(opts.flags), &memory, &input);
             println!("{}", randomx_rs::hex(&h));
         }
         "commit" => {
@@ -94,47 +174,45 @@ fn main() {
                 usage();
             }
             let input = parse_input(&rest[1]);
-            let cache = Arc::new(Cache::new(&key));
-            let memory = Memory::Light(cache);
-            let mut vm = Vm::new(flags);
-            let h = calculate_hash(&mut vm, &memory, &input);
+            let memory = build_memory(&opts);
+            let h = calculate_hash(&mut Vm::new(opts.flags), &memory, &input);
             let c = calculate_commitment(&input, &h);
             println!("hash       {}", randomx_rs::hex(&h));
             println!("commitment {}", randomx_rs::hex(&c));
         }
         "bench" => {
             let nonces: u64 = rest.get(1).and_then(|v| v.parse().ok()).unwrap_or(5);
-            let cache = Arc::new(Cache::new(&key));
-            let memory = Memory::Light(cache);
+            let memory = build_memory(&opts);
             let start = Instant::now();
-            let hashes: Vec<[u8; 32]> = if threads <= 1 {
-                let mut vm = Vm::new(flags);
+            let threads = opts.threads;
+            let last = if threads <= 1 {
+                let mut vm = Vm::new(opts.flags);
                 let _ = calculate_hash(&mut vm, &memory, b"warmup");
-                (0..nonces)
-                    .map(|n| calculate_hash(&mut vm, &memory, &n.to_le_bytes()))
-                    .collect()
+                let mut last = [0u8; 32];
+                for n in 0..nonces {
+                    last = calculate_hash(&mut vm, &memory, &n.to_le_bytes());
+                }
+                last
             } else {
                 let per = (nonces + threads as u64 - 1) / threads as u64;
-                std::thread::scope(|scope| {
+                let memory = &memory;
+                let results: Vec<[u8; 32]> = std::thread::scope(|scope| {
                     let handles: Vec<_> = (0..threads)
                         .map(|w| {
-                            let memory = memory.clone();
                             let first = w as u64 * per;
                             let count = per.min(nonces.saturating_sub(first));
                             scope.spawn(move || {
-                                let mut vm = Vm::new(flags);
-                                let _ = calculate_hash(&mut vm, &memory, b"warmup");
+                                let mut vm = Vm::new(opts.flags);
+                                let _ = calculate_hash(&mut vm, memory, b"warmup");
                                 (first..first + count)
-                                    .map(|n| calculate_hash(&mut vm, &memory, &n.to_le_bytes()))
+                                    .map(|n| calculate_hash(&mut vm, memory, &n.to_le_bytes()))
                                     .collect::<Vec<[u8; 32]>>()
                             })
                         })
                         .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().expect("bench worker panicked"))
-                        .collect()
-                })
+                    handles.into_iter().flat_map(|h| h.join().expect("bench worker panicked")).collect()
+                });
+                *results.last().unwrap()
             };
             let elapsed = start.elapsed();
             let secs = elapsed.as_secs_f64();
@@ -143,82 +221,42 @@ fn main() {
                 nonces,
                 secs,
                 nonces as f64 / secs,
-                randomx_rs::hex(hashes.last().unwrap())
+                randomx_rs::hex(&last)
             );
         }
         "mine" => {
-            // Minimal proof-of-work loop: hash nonces per thread until a hash
-            // starts with `--target` zero bits, print the winner and its hash.
-            let target_bits: u32 = rest
-                .get(1)
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(16)
-                .min(256);
-            let limit: u64 = rest.get(2).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
-            let cache = Arc::new(Cache::new(&key));
-            let memory = Memory::Light(cache);
+            let target_bits: u32 = rest.get(1).and_then(|v| v.parse().ok()).unwrap_or(16).min(256);
+            let limit: u64 = rest.get(2).and_then(|v| v.parse().ok()).unwrap_or(100_000);
+            let memory = build_memory(&opts);
             let start = Instant::now();
-            let found = std::sync::atomic::AtomicU64::new(0);
-            let result: std::sync::Mutex<Option<(u64, [u8; 32])>> = std::sync::Mutex::new(None);
-            let per = if limit == u64::MAX {
-                u64::MAX / threads as u64
-            } else {
-                (limit + threads as u64 - 1) / threads as u64
-            };
-            std::thread::scope(|scope| {
-                for w in 0..threads {
-                    let memory = memory.clone();
-                    let start_nonce = w as u64 * per;
-                    let end_nonce = start_nonce.saturating_add(per).min(limit);
-                    let found = &found;
-                    let result = &result;
-                    scope.spawn(move || {
-                        let mut vm = Vm::new(flags);
-                        let mut nonce = start_nonce;
-                        while nonce < end_nonce {
-                            if found.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                                return;
-                            }
-                            let h = calculate_hash(&mut vm, &memory, &nonce.to_le_bytes());
-                            if leading_zero_bits(&h) >= target_bits {
-                                found.store(1, std::sync::atomic::Ordering::Relaxed);
-                                let mut slot = result.lock().unwrap();
-                                if slot.is_none() {
-                                    *slot = Some((nonce, h));
-                                }
-                                return;
-                            }
-                            nonce += 1;
-                        }
-                    });
-                }
-            });
-            let winner = result.lock().unwrap().to_owned();
-            if let Some((nonce, hash)) = winner {
-                println!(
+            match mine_range(opts.flags, &memory, 0, limit, target_bits, opts.threads) {
+                Some((nonce, hash)) => println!(
                     "found nonce {} -> {} ({} leading zero bits in {:.1}s)",
                     nonce,
                     randomx_rs::hex(&hash),
                     leading_zero_bits(&hash),
                     start.elapsed().as_secs_f64()
-                );
-            } else {
-                println!("no match in {} nonces ({:.1}s)", limit, start.elapsed().as_secs_f64());
+                ),
+                None => println!("no match in {} nonces ({:.1}s)", limit, start.elapsed().as_secs_f64()),
             }
+        }
+        "build-dataset" => {
+            if rest.len() < 2 {
+                usage();
+            }
+            let path = PathBuf::from(&rest[1]);
+            let cache = load_cache(&opts);
+            let t = Instant::now();
+            let (mut dataset, huge) = Dataset::try_new_hugepages();
+            dataset.init_range_parallel(&cache, 0, randomx_rs::dataset::DATASET_ITEMS, opts.threads);
+            dataset.save_to_file(&path).expect("write dataset");
+            println!(
+                "dataset: {} bytes in {:.1}s (hugepages={})",
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                t.elapsed().as_secs_f64(),
+                huge
+            );
         }
         _ => usage(),
     }
-}
-
-fn leading_zero_bits(h: &[u8; 32]) -> u32 {
-    let mut bits = 0;
-    for b in h {
-        if *b == 0 {
-            bits += 8;
-        } else {
-            bits += b.leading_zeros();
-            break;
-        }
-    }
-    bits
 }
