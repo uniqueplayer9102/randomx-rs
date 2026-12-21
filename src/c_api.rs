@@ -36,7 +36,7 @@ pub struct RandomxCache {
 
 /// `randomx_dataset` handle. Items are filled in place by `randomx_init_dataset`.
 pub struct RandomxDataset {
-    dataset: Option<Dataset>,
+    dataset: Option<Arc<Dataset>>,
 }
 
 /// `randomx_vm` handle.
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn randomx_release_cache(cache: *mut RandomxCache) {
 #[no_mangle]
 pub extern "C" fn randomx_alloc_dataset(_flags: u32) -> *mut RandomxDataset {
     let (dataset, _) = Dataset::try_new_hugepages();
-    Box::into_raw(Box::new(RandomxDataset { dataset: Some(dataset) }))
+    Box::into_raw(Box::new(RandomxDataset { dataset: Some(Arc::new(dataset)) }))
 }
 
 /// Initialize `item_count` dataset items starting at `start_item`.
@@ -130,8 +130,11 @@ pub unsafe extern "C" fn randomx_init_dataset(
         return;
     }
     let Some(c) = &(*cache).cache else { return };
-    if let Some(ds) = &mut (*dataset).dataset {
-        ds.init_range_parallel(c, start_item, start_item + item_count, 1);
+    if let Some(arc) = &mut (*dataset).dataset {
+        // Only mutates when no VM is sharing the dataset (unique ownership).
+        if let Some(ds) = Arc::get_mut(arc) {
+            ds.init_range_parallel(c, start_item, start_item + item_count, 1);
+        }
     }
 }
 
@@ -140,8 +143,8 @@ pub unsafe extern "C" fn randomx_get_dataset_memory(dataset: *mut RandomxDataset
     if dataset.is_null() {
         return std::ptr::null_mut();
     }
-    match &mut (*dataset).dataset {
-        Some(ds) => ds.memory.as_mut_ptr() as *mut c_void,
+    match &(*dataset).dataset {
+        Some(ds) => ds.memory.as_ptr() as *mut c_void,
         None => std::ptr::null_mut(),
     }
 }
@@ -169,7 +172,7 @@ pub unsafe extern "C" fn randomx_create_vm(
     let dataset_arc = if dataset.is_null() {
         None
     } else {
-        (*dataset).dataset.take().map(Arc::new)
+        (*dataset).dataset.clone()
     };
     let vm_flags = if flags & RANDOMX_FLAG_V2 != 0 { FLAG_V2 } else { 0 };
     let vm = Vm::new(vm_flags);
@@ -191,8 +194,8 @@ pub unsafe extern "C" fn randomx_vm_set_dataset(machine: *mut RandomxVm, dataset
     if machine.is_null() || dataset.is_null() {
         return;
     }
-    if let Some(ds) = (*dataset).dataset.take() {
-        (*machine).dataset = Some(Arc::new(ds));
+    if let Some(ds) = &(*dataset).dataset {
+        (*machine).dataset = Some(ds.clone());
     }
 }
 
@@ -418,8 +421,16 @@ mod fullmem_tests {
             // elsewhere). Here we check alloc/get/release don't crash.
             let ds = randomx_alloc_dataset(0);
             assert!(!ds.is_null());
-            assert!(!randomx_get_dataset_memory(ds).is_null());
+            let mem = randomx_get_dataset_memory(ds);
+            assert!(!mem.is_null());
             assert_eq!(randomx_dataset_item_count(), crate::dataset::DATASET_ITEMS);
+            // set_dataset must not steal the handle: a second call and the
+            // memory accessor still work afterwards.
+            let vm = randomx_create_vm(randomx_get_flags() | RANDOMX_FLAG_FULL_MEM, cache, ds);
+            randomx_vm_set_dataset(vm, ds);
+            randomx_vm_set_dataset(vm, ds);
+            assert_eq!(randomx_get_dataset_memory(ds), mem);
+            randomx_destroy_vm(vm);
             randomx_release_dataset(ds);
             randomx_release_cache(cache);
         }
