@@ -681,6 +681,18 @@ pub fn compile_dataset_item(cache: &crate::dataset::Cache) -> Option<JitCode> {
         // register_value = r[addr_reg]
         let addr = REG_R[prog.addr_reg % 8];
         mov_rr(&mut code, 7, addr);
+        // Prefetch the cache line for the *next* pass now, so the miss
+        // overlaps the rest of this pass's work (the reference does the same).
+        // rax = cache_memory + ((rdi & CACHE_MASK) << 6); prefetchnta [rax]
+        mov_ri64(&mut code, 1, crate::dataset::CACHE_ITEMS - 1);
+        mov_rr(&mut code, 0, 7);
+        and_rr(&mut code, 0, 1);
+        shl_ri(&mut code, 0, 6);
+        add_rr(&mut code, 0, 3);
+        // prefetchnta [rax] : 0F 18 /0
+        code.emit8(0x0f);
+        code.emit8(0x18);
+        code.emit8(0x00);
     }
 
     for q in 0..8u8 {
