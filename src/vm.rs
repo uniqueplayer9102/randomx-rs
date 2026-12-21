@@ -273,6 +273,201 @@ fn fround(v: f64) -> f64 {
     v
 }
 
+
+/// Run the decoded ops once over `reg`/`sp`: the instruction loop of one
+/// iteration, without the scratchpad preamble or the dataset tail.
+pub(crate) fn exec_ops(
+    reg: &mut RegisterFile,
+    sp: &mut [u8],
+    ops: &[Op],
+    v2: bool,
+    config: &ProgramConfig,
+) {
+let mut pc: usize = 0;
+let n = ops.len();
+while pc < n {
+    match ops[pc] {
+        Op::IAddRS { dst, src, shift, imm } => {
+            let d = dst as usize;
+            let s = src as usize;
+            reg.r[d] = reg.r[d].wrapping_add(reg.r[s] << shift).wrapping_add(imm);
+        }
+        Op::IAddM { dst, src, imm, mask } => {
+            let d = dst as usize;
+            let base = if src == dst { 0 } else { reg.r[src as usize] };
+            let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
+            reg.r[d] = reg.r[d].wrapping_add(v);
+        }
+        Op::ISubR { dst, src, imm, imm_src } => {
+            let d = dst as usize;
+            let subtrahend = if imm_src { imm } else { reg.r[src as usize] };
+            reg.r[d] = reg.r[d].wrapping_sub(subtrahend);
+        }
+        Op::ISubM { dst, src, imm, mask } => {
+            let d = dst as usize;
+            let base = if src == dst { 0 } else { reg.r[src as usize] };
+            let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
+            reg.r[d] = reg.r[d].wrapping_sub(v);
+        }
+        Op::IMulR { dst, src, imm, imm_src } => {
+            let d = dst as usize;
+            let m = if imm_src { imm } else { reg.r[src as usize] };
+            reg.r[d] = reg.r[d].wrapping_mul(m);
+        }
+        Op::IMulM { dst, src, imm, mask } => {
+            let d = dst as usize;
+            let base = if src == dst { 0 } else { reg.r[src as usize] };
+            let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
+            reg.r[d] = reg.r[d].wrapping_mul(v);
+        }
+        Op::IMulHR { dst, src } => {
+            let d = dst as usize;
+            let s = src as usize;
+            reg.r[d] = mulh(reg.r[d], reg.r[s]);
+        }
+        Op::IMulHM { dst, src, imm, mask } => {
+            let d = dst as usize;
+            let base = if src == dst { 0 } else { reg.r[src as usize] };
+            let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
+            reg.r[d] = mulh(reg.r[d], v);
+        }
+        Op::ISMulHR { dst, src } => {
+            let d = dst as usize;
+            let s = src as usize;
+            reg.r[d] = crate::superscalar::smulh(reg.r[d] as i64, reg.r[s] as i64) as u64;
+        }
+        Op::ISMulHM { dst, src, imm, mask } => {
+            let d = dst as usize;
+            let base = if src == dst { 0 } else { reg.r[src as usize] };
+            let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
+            reg.r[d] = crate::superscalar::smulh(reg.r[d] as i64, v as i64) as u64;
+        }
+        Op::INegR { dst } => {
+            let d = dst as usize;
+            reg.r[d] = reg.r[d].wrapping_neg();
+        }
+        Op::IXorR { dst, src, imm, imm_src } => {
+            let d = dst as usize;
+            let x = if imm_src { imm } else { reg.r[src as usize] };
+            reg.r[d] ^= x;
+        }
+        Op::IXorM { dst, src, imm, mask } => {
+            let d = dst as usize;
+            let base = if src == dst { 0 } else { reg.r[src as usize] };
+            let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
+            reg.r[d] ^= v;
+        }
+        Op::IRorR { dst, src, imm, imm_src } => {
+            let d = dst as usize;
+            let cnt = if imm_src { imm } else { reg.r[src as usize] };
+            reg.r[d] = reg.r[d].rotate_right((cnt & 63) as u32);
+        }
+        Op::IrolR { dst, src, imm, imm_src } => {
+            let d = dst as usize;
+            let cnt = if imm_src { imm } else { reg.r[src as usize] };
+            reg.r[d] = reg.r[d].rotate_left((cnt & 63) as u32);
+        }
+        Op::ISwapR { dst, src } => {
+            reg.r.swap(dst as usize, src as usize);
+        }
+        Op::FSwapR { dst } => {
+            let v = if dst < 4 { &mut reg.f[dst as usize] } else { &mut reg.e[(dst - 4) as usize] };
+            std::mem::swap(&mut v.lo, &mut v.hi);
+        }
+        Op::FAddR { dst, src } => {
+            let d = &mut reg.f[dst as usize];
+            let s = &reg.a[src as usize];
+            d.lo = fround(d.lo + s.lo);
+            d.hi = fround(d.hi + s.hi);
+        }
+        Op::FAddM { dst, src, imm, mask } => {
+            let addr = ((reg.r[src as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let raw: [u8; 8] = sp[addr..addr + 8].try_into().unwrap();
+            let s = cvt_packed_int_f128(raw);
+            let d = &mut reg.f[dst as usize];
+            d.lo = fround(d.lo + s.lo);
+            d.hi = fround(d.hi + s.hi);
+        }
+        Op::FSubR { dst, src } => {
+            let d = &mut reg.f[dst as usize];
+            let s = &reg.a[src as usize];
+            d.lo = fround(d.lo - s.lo);
+            d.hi = fround(d.hi - s.hi);
+        }
+        Op::FSubM { dst, src, imm, mask } => {
+            let addr = ((reg.r[src as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let raw: [u8; 8] = sp[addr..addr + 8].try_into().unwrap();
+            let s = cvt_packed_int_f128(raw);
+            let d = &mut reg.f[dst as usize];
+            d.lo = fround(d.lo - s.lo);
+            d.hi = fround(d.hi - s.hi);
+        }
+        Op::FScalR { dst } => {
+            let d = &mut reg.f[dst as usize];
+            d.lo = bits_to_f64(f64_to_bits(d.lo) ^ 0x80F0_0000_0000_0000);
+            d.hi = bits_to_f64(f64_to_bits(d.hi) ^ 0x80F0_0000_0000_0000);
+        }
+        Op::FMulR { dst, src } => {
+            let d = &mut reg.e[dst as usize];
+            let s = &reg.a[src as usize];
+            d.lo = fround(d.lo * s.lo);
+            d.hi = fround(d.hi * s.hi);
+        }
+        Op::FDivM { dst, src, imm, mask } => {
+            let addr = ((reg.r[src as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
+            let raw: [u8; 8] = sp[addr..addr + 8].try_into().unwrap();
+            let mut s = cvt_packed_int_f128(raw);
+            let em = config.e_mask;
+            s.lo = bits_to_f64((f64_to_bits(s.lo) & DYNAMIC_MANTISSA_MASK) | em[0]);
+            s.hi = bits_to_f64((f64_to_bits(s.hi) & DYNAMIC_MANTISSA_MASK) | em[1]);
+            let d = &mut reg.e[dst as usize];
+            d.lo = fround(d.lo / s.lo);
+            d.hi = fround(d.hi / s.hi);
+        }
+        Op::FSqrtR { dst } => {
+            let d = &mut reg.e[dst as usize];
+            d.lo = fround(d.lo.sqrt());
+            d.hi = fround(d.hi.sqrt());
+        }
+        Op::CBranch { dst, target, imm, cond_mask } => {
+            let d = dst as usize;
+            reg.r[d] = reg.r[d].wrapping_add(imm);
+            if reg.r[d] & cond_mask == 0 {
+                // The reference does pc = ibc.target and then still runs the
+                // loop's ++pc, so the jump lands on target + 1 (target is the
+                // index of the last write to creg, -1 before any write).
+                pc = (target + 1) as usize;
+                continue;
+            }
+        }
+        Op::CFround { src, imm } => {
+            let v = reg.r[src as usize].rotate_right(imm as u32);
+            if !v2 || (v & 60) == 0 {
+                let mode = (v & 3) as u32;
+                #[cfg(target_arch = "x86_64")]
+                set_mxcsr(MXCSR_DEFAULT | (mode << 13));
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = mode;
+                }
+            }
+        }
+        Op::IStore { dst, src, imm, mask } => {
+            let addr = ((reg.r[dst as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
+            sp[addr..addr + 8].copy_from_slice(&reg.r[src as usize].to_le_bytes());
+        }
+        Op::Nop => {}
+    }
+    pc += 1;
+}
+}
+
 pub struct Vm {
     pub reg: RegisterFile,
     pub config: ProgramConfig,
@@ -514,189 +709,7 @@ impl Vm {
             }
 
             // ---- instruction loop ----
-            let mut pc: usize = 0;
-            let n = ops.len();
-            while pc < n {
-                match ops[pc] {
-                    Op::IAddRS { dst, src, shift, imm } => {
-                        let d = dst as usize;
-                        let s = src as usize;
-                        reg.r[d] = reg.r[d].wrapping_add(reg.r[s] << shift).wrapping_add(imm);
-                    }
-                    Op::IAddM { dst, src, imm, mask } => {
-                        let d = dst as usize;
-                        let base = if src == dst { 0 } else { reg.r[src as usize] };
-                        let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
-                        reg.r[d] = reg.r[d].wrapping_add(v);
-                    }
-                    Op::ISubR { dst, src, imm, imm_src } => {
-                        let d = dst as usize;
-                        let subtrahend = if imm_src { imm } else { reg.r[src as usize] };
-                        reg.r[d] = reg.r[d].wrapping_sub(subtrahend);
-                    }
-                    Op::ISubM { dst, src, imm, mask } => {
-                        let d = dst as usize;
-                        let base = if src == dst { 0 } else { reg.r[src as usize] };
-                        let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
-                        reg.r[d] = reg.r[d].wrapping_sub(v);
-                    }
-                    Op::IMulR { dst, src, imm, imm_src } => {
-                        let d = dst as usize;
-                        let m = if imm_src { imm } else { reg.r[src as usize] };
-                        reg.r[d] = reg.r[d].wrapping_mul(m);
-                    }
-                    Op::IMulM { dst, src, imm, mask } => {
-                        let d = dst as usize;
-                        let base = if src == dst { 0 } else { reg.r[src as usize] };
-                        let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
-                        reg.r[d] = reg.r[d].wrapping_mul(v);
-                    }
-                    Op::IMulHR { dst, src } => {
-                        let d = dst as usize;
-                        let s = src as usize;
-                        reg.r[d] = mulh(reg.r[d], reg.r[s]);
-                    }
-                    Op::IMulHM { dst, src, imm, mask } => {
-                        let d = dst as usize;
-                        let base = if src == dst { 0 } else { reg.r[src as usize] };
-                        let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
-                        reg.r[d] = mulh(reg.r[d], v);
-                    }
-                    Op::ISMulHR { dst, src } => {
-                        let d = dst as usize;
-                        let s = src as usize;
-                        reg.r[d] = crate::superscalar::smulh(reg.r[d] as i64, reg.r[s] as i64) as u64;
-                    }
-                    Op::ISMulHM { dst, src, imm, mask } => {
-                        let d = dst as usize;
-                        let base = if src == dst { 0 } else { reg.r[src as usize] };
-                        let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
-                        reg.r[d] = crate::superscalar::smulh(reg.r[d] as i64, v as i64) as u64;
-                    }
-                    Op::INegR { dst } => {
-                        let d = dst as usize;
-                        reg.r[d] = reg.r[d].wrapping_neg();
-                    }
-                    Op::IXorR { dst, src, imm, imm_src } => {
-                        let d = dst as usize;
-                        let x = if imm_src { imm } else { reg.r[src as usize] };
-                        reg.r[d] ^= x;
-                    }
-                    Op::IXorM { dst, src, imm, mask } => {
-                        let d = dst as usize;
-                        let base = if src == dst { 0 } else { reg.r[src as usize] };
-                        let addr = ((base.wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let v = u64::from_le_bytes(sp[addr..addr + 8].try_into().unwrap());
-                        reg.r[d] ^= v;
-                    }
-                    Op::IRorR { dst, src, imm, imm_src } => {
-                        let d = dst as usize;
-                        let cnt = if imm_src { imm } else { reg.r[src as usize] };
-                        reg.r[d] = reg.r[d].rotate_right((cnt & 63) as u32);
-                    }
-                    Op::IrolR { dst, src, imm, imm_src } => {
-                        let d = dst as usize;
-                        let cnt = if imm_src { imm } else { reg.r[src as usize] };
-                        reg.r[d] = reg.r[d].rotate_left((cnt & 63) as u32);
-                    }
-                    Op::ISwapR { dst, src } => {
-                        reg.r.swap(dst as usize, src as usize);
-                    }
-                    Op::FSwapR { dst } => {
-                        let v = if dst < 4 { &mut reg.f[dst as usize] } else { &mut reg.e[(dst - 4) as usize] };
-                        std::mem::swap(&mut v.lo, &mut v.hi);
-                    }
-                    Op::FAddR { dst, src } => {
-                        let d = &mut reg.f[dst as usize];
-                        let s = &reg.a[src as usize];
-                        d.lo = fround(d.lo + s.lo);
-                        d.hi = fround(d.hi + s.hi);
-                    }
-                    Op::FAddM { dst, src, imm, mask } => {
-                        let addr = ((reg.r[src as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let raw: [u8; 8] = sp[addr..addr + 8].try_into().unwrap();
-                        let s = cvt_packed_int_f128(raw);
-                        let d = &mut reg.f[dst as usize];
-                        d.lo = fround(d.lo + s.lo);
-                        d.hi = fround(d.hi + s.hi);
-                    }
-                    Op::FSubR { dst, src } => {
-                        let d = &mut reg.f[dst as usize];
-                        let s = &reg.a[src as usize];
-                        d.lo = fround(d.lo - s.lo);
-                        d.hi = fround(d.hi - s.hi);
-                    }
-                    Op::FSubM { dst, src, imm, mask } => {
-                        let addr = ((reg.r[src as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let raw: [u8; 8] = sp[addr..addr + 8].try_into().unwrap();
-                        let s = cvt_packed_int_f128(raw);
-                        let d = &mut reg.f[dst as usize];
-                        d.lo = fround(d.lo - s.lo);
-                        d.hi = fround(d.hi - s.hi);
-                    }
-                    Op::FScalR { dst } => {
-                        let d = &mut reg.f[dst as usize];
-                        d.lo = bits_to_f64(f64_to_bits(d.lo) ^ 0x80F0_0000_0000_0000);
-                        d.hi = bits_to_f64(f64_to_bits(d.hi) ^ 0x80F0_0000_0000_0000);
-                    }
-                    Op::FMulR { dst, src } => {
-                        let d = &mut reg.e[dst as usize];
-                        let s = &reg.a[src as usize];
-                        d.lo = fround(d.lo * s.lo);
-                        d.hi = fround(d.hi * s.hi);
-                    }
-                    Op::FDivM { dst, src, imm, mask } => {
-                        let addr = ((reg.r[src as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        let raw: [u8; 8] = sp[addr..addr + 8].try_into().unwrap();
-                        let mut s = cvt_packed_int_f128(raw);
-                        let em = config.e_mask;
-                        s.lo = bits_to_f64((f64_to_bits(s.lo) & DYNAMIC_MANTISSA_MASK) | em[0]);
-                        s.hi = bits_to_f64((f64_to_bits(s.hi) & DYNAMIC_MANTISSA_MASK) | em[1]);
-                        let d = &mut reg.e[dst as usize];
-                        d.lo = fround(d.lo / s.lo);
-                        d.hi = fround(d.hi / s.hi);
-                    }
-                    Op::FSqrtR { dst } => {
-                        let d = &mut reg.e[dst as usize];
-                        d.lo = fround(d.lo.sqrt());
-                        d.hi = fround(d.hi.sqrt());
-                    }
-                    Op::CBranch { dst, target, imm, cond_mask } => {
-                        let d = dst as usize;
-                        reg.r[d] = reg.r[d].wrapping_add(imm);
-                        if reg.r[d] & cond_mask == 0 {
-                            // The reference does pc = ibc.target and then still runs the
-                            // loop's ++pc, so the jump lands on target + 1 (target is the
-                            // index of the last write to creg, -1 before any write).
-                            pc = (target + 1) as usize;
-                            continue;
-                        }
-                    }
-                    Op::CFround { src, imm } => {
-                        let v = reg.r[src as usize].rotate_right(imm as u32);
-                        if !v2 || (v & 60) == 0 {
-                            let mode = (v & 3) as u32;
-                            #[cfg(target_arch = "x86_64")]
-                            set_mxcsr(MXCSR_DEFAULT | (mode << 13));
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                let _ = mode;
-                            }
-                        }
-                    }
-                    Op::IStore { dst, src, imm, mask } => {
-                        let addr = ((reg.r[dst as usize].wrapping_add(imm as u64)) & mask.mask()) as usize;
-                        sp[addr..addr + 8].copy_from_slice(&reg.r[src as usize].to_le_bytes());
-                    }
-                    Op::Nop => {}
-                }
-                pc += 1;
-            }
+            exec_ops(reg, sp, ops, v2, config);
 
             // ---- end of iteration ----
             // The dataset item for this iteration is at the *current* ma.
@@ -886,3 +899,83 @@ pub type SharedDataset = std::sync::Arc<Dataset>;
 
 
 
+
+#[cfg(test)]
+mod rounding_tests {
+    use super::*;
+
+    /// Reference tests.cpp FADD_R rounding-mode vectors: the same operands
+    /// added under RoundToNearest / RoundDown / RoundUp / RoundToZero.
+    #[test]
+    fn fadd_r_rounding_modes() {
+        let cases: [(u32, [u8; 16]); 4] = [
+            (0x0000, [0xb9, 0x32, 0xe0, 0x48, 0xa7, 0x30, 0xce, 0xc1, 0xfe, 0xa6, 0xea, 0x63, 0x3b, 0xcc, 0x2d, 0x40]),
+            (0x2000, [0xb9, 0x32, 0xe0, 0x48, 0xa7, 0x30, 0xce, 0xc1, 0xfd, 0xa6, 0xea, 0x63, 0x3b, 0xcc, 0x2d, 0x40]),
+            (0x4000, [0xb8, 0x32, 0xe0, 0x48, 0xa7, 0x30, 0xce, 0xc1, 0xfe, 0xa6, 0xea, 0x63, 0x3b, 0xcc, 0x2d, 0x40]),
+            (0x6000, [0xb8, 0x32, 0xe0, 0x48, 0xa7, 0x30, 0xce, 0xc1, 0xfd, 0xa6, 0xea, 0x63, 0x3b, 0xcc, 0x2d, 0x40]),
+        ];
+        let ops = [Op::FAddR { dst: 0, src: 1 }];
+        let config = ProgramConfig { e_mask: [0, 0], read_reg: [0, 2, 4, 6] };
+        let mut sp = vec![0u8; 64];
+        for (rc, expect) in cases {
+            #[cfg(target_arch = "x86_64")]
+            let saved = get_mxcsr();
+            #[cfg(target_arch = "x86_64")]
+            set_mxcsr((MXCSR_DEFAULT & !0x6000) | rc);
+            let mut reg = RegisterFile::default();
+            reg.f[0] = VecF64 {
+                lo: f64::from_bits(0xc1ce30b3c4223576),
+                hi: f64::from_bits(0x3ffd2c97cc4ef015),
+            };
+            reg.a[1] = VecF64 {
+                lo: f64::from_bits(0x40b8f684057a59e1),
+                hi: f64::from_bits(0x402a26a86a60c8fb),
+            };
+            exec_ops(&mut reg, &mut sp, &ops, false, &config);
+            #[cfg(target_arch = "x86_64")]
+            set_mxcsr(saved);
+            let mut got = [0u8; 16];
+            got[..8].copy_from_slice(&reg.f[0].lo.to_bits().to_le_bytes());
+            got[8..].copy_from_slice(&reg.f[0].hi.to_bits().to_le_bytes());
+            assert_eq!(got, expect, "rounding control 0x{:04x}", rc);
+        }
+    }
+
+    #[test]
+    fn isub_r_and_imul_r_execute_vectors() {
+        // tests.cpp: ISUB_R wraps at 32 bits into the upper half.
+        let config = ProgramConfig { e_mask: [0, 0], read_reg: [0, 2, 4, 6] };
+        let mut sp = vec![0u8; 64];
+        let mut reg = RegisterFile::default();
+        reg.r[3] = 1;
+        reg.r[4] = 0xFFFFFFFF;
+        exec_ops(&mut reg, &mut sp, &[Op::ISubR { dst: 3, src: 4, imm: 0, imm_src: false }], false, &config);
+        assert_eq!(reg.r[3], 0xFFFFFFFF00000002);
+
+        // IMUL_R execute
+        let mut reg = RegisterFile::default();
+        reg.r[3] = 0xBC550E96BA88A72B;
+        reg.r[4] = 0xF5391FA9F18D6273;
+        exec_ops(&mut reg, &mut sp, &[Op::IMulR { dst: 3, src: 4, imm: 0, imm_src: false }], false, &config);
+        assert_eq!(reg.r[3], 0x28723424A9108E51);
+
+        // IMUL_R with immediate: 1 * sign_extend(3234567890) == 0xffffffffc0cb96d2
+        let mut reg = RegisterFile::default();
+        reg.r[3] = 1;
+        exec_ops(&mut reg, &mut sp, &[Op::IMulR { dst: 3, src: 3, imm: 0xffffffffc0cb96d2, imm_src: true }], false, &config);
+        assert_eq!(reg.r[3], 0xffffffffc0cb96d2);
+
+        // ISUB_R with immediate: 0 - imm64 == ~imm64 + 1 == 0x3f34692e
+        let mut reg = RegisterFile::default();
+        reg.r[3] = 0;
+        exec_ops(&mut reg, &mut sp, &[Op::ISubR { dst: 3, src: 3, imm: 0xffffffffc0cb96d2, imm_src: true }], false, &config);
+        assert_eq!(reg.r[3], 0x3f34692e);
+
+        // IADD_RS overflow: 0x8000... + (0x1000... << 3) == 0
+        let mut reg = RegisterFile::default();
+        reg.r[3] = 0x8000000000000000;
+        reg.r[4] = 0x1000000000000000;
+        exec_ops(&mut reg, &mut sp, &[Op::IAddRS { dst: 3, src: 4, shift: 3, imm: 0 }], false, &config);
+        assert_eq!(reg.r[3], 0);
+    }
+}
