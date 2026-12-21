@@ -131,6 +131,8 @@ pub struct Cache {
     /// Native-compiled superscalar programs, index-aligned with `programs`.
     /// Empty when the JIT could not be used (non-x86_64 or mmap failure).
     pub jitted: Vec<crate::jit::JitCode>,
+    /// Native-compiled whole `initDatasetItem` function, when available.
+    pub item_jit: Option<crate::jit::JitCode>,
     pub key: Vec<u8>,
 }
 
@@ -159,7 +161,9 @@ impl Cache {
             .iter()
             .filter_map(|p| crate::jit::compile_superscalar(p, &reciprocals))
             .collect();
-        Cache { memory, programs, reciprocals, compiled: decoded, jitted, key: key.to_vec() }
+        let mut cache = Cache { memory, programs, reciprocals, compiled: decoded, jitted, item_jit: None, key: key.to_vec() };
+        cache.item_jit = crate::jit::compile_dataset_item(&cache);
+        cache
     }
 
     /// Save the 256 MiB Argon2 memory, superscalar programs and reciprocals
@@ -279,7 +283,9 @@ impl Cache {
             .iter()
             .filter_map(|p| crate::jit::compile_superscalar(p, &reciprocals))
             .collect();
-        Some(Cache { memory, programs, reciprocals, compiled: decoded, jitted, key: key.to_vec() })
+        let mut cache = Cache { memory, programs, reciprocals, compiled: decoded, jitted, item_jit: None, key: key.to_vec() };
+        cache.item_jit = crate::jit::compile_dataset_item(&cache);
+        Some(cache)
     }
 
     /// Byte view of the first `n` bytes of the cache memory.
@@ -292,6 +298,15 @@ impl Cache {
     /// Generate one 64-byte dataset item (the reference's `initDatasetItem`).
     #[inline]
     pub fn dataset_item(&self, item_number: u64) -> [u64; 8] {
+        if let Some(jit) = &self.item_jit {
+            // SAFETY: compiled by compile_dataset_item for this cache; signature
+            // is fn(u64, *mut [u64; 8], *const u64).
+            let f: extern "C" fn(u64, *mut [u64; 8], *const u64) =
+                unsafe { std::mem::transmute(jit.as_ptr()) };
+            let mut out = [0u64; 8];
+            f(item_number, &mut out, self.memory.as_ptr());
+            return out;
+        }
         let mut rl = [0u64; 8];
         let r0 = (item_number.wrapping_add(1)).wrapping_mul(SUPERSCALAR_MUL0);
         rl[0] = r0;

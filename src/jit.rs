@@ -544,3 +544,141 @@ pub fn compile_superscalar(prog: &crate::superscalar::SuperscalarProgram, recipr
     }
     Some(code)
 }
+
+// ---------------------------------------------------------------------------
+// Whole dataset-item JIT (all 8 superscalar passes + cache mix in one function)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn and_rr(c: &mut JitCode, dst: u8, src: u8) {
+    emit_rr(c, true, &[0x23], dst, src);
+}
+
+#[inline]
+fn shl_ri(c: &mut JitCode, dst: u8, imm: u8) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xc1);
+    c.emit8(0xe0 | (dst & 7));
+    c.emit8(imm & 63);
+}
+
+/// Compile `initDatasetItem` for one cache into
+/// `fn(item_number: u64, out: *mut [u64; 8], cache_memory: *const u64)`.
+///
+/// The eight superscalar programs are inlined, the cache mix read is a masked
+/// load from `cache_memory`, and the initial register values follow the
+/// interpreter's constants. Removes 8 calls and all per-program set-up from
+/// the light-mode hot path.
+///
+/// Register allocation (System V entry: rdi=item, rsi=out, rdx=cache_memory):
+///   rbx = cache_memory (persistent)
+///   rbp = out          (persistent)
+///   rdi = register_value (persistent between passes)
+///   rsi = mix address  (recomputed per pass, read after the program body)
+///   rax, rcx, rdx = scratch (rdx is clobbered by the one-operand mul/imul)
+///   r8..r15 = the RandomX integer registers
+pub fn compile_dataset_item(cache: &crate::dataset::Cache) -> Option<JitCode> {
+    use crate::superscalar::SsType;
+    if cache.programs.len() != crate::dataset::CACHE_ACCESSES {
+        return None;
+    }
+    let total_instrs: usize = cache.programs.iter().map(|p| p.program.len()).sum();
+    let mut code = JitCode::new(total_instrs * 24 + 1024)?;
+
+    push_r(&mut code, 3);  // rbx
+    push_r(&mut code, 5);  // rbp
+    push_r(&mut code, 12);
+    push_r(&mut code, 13);
+    push_r(&mut code, 14);
+    push_r(&mut code, 15);
+
+    mov_rr(&mut code, 3, 2);  // rbx = cache_memory
+    mov_rr(&mut code, 5, 6);  // rbp = out
+
+    const MUL0: u64 = 6364136223846793005;
+    const ADD: [u64; 7] = [
+        9298411001130361340, 12065312585734608966, 9306329213124626780,
+        5281919268842080866, 10536153434571861004, 3398623926847679864,
+        9549104520008361294,
+    ];
+    // rax = (item_number + 1) * MUL0  (rdi still holds item_number)
+    mov_rr(&mut code, 0, 7);
+    add_ri32(&mut code, 0, 1);
+    mov_ri64(&mut code, 1, MUL0);
+    imul_rr(&mut code, 0, 1);
+    mov_rr(&mut code, 8, 0); // r8 = r0
+    for i in 1..8u8 {
+        mov_rr(&mut code, REG_R[i as usize], 0);
+        mov_ri64(&mut code, 1, ADD[i as usize - 1]);
+        xor_rr(&mut code, REG_R[i as usize], 1);
+    }
+    // rdi is already register_value = item_number
+
+    for prog in cache.programs.iter() {
+        // rsi = cache_memory + (register_value & (CACHE_ITEMS - 1)) * 64
+        mov_ri64(&mut code, 1, crate::dataset::CACHE_ITEMS - 1);
+        mov_rr(&mut code, 0, 7);
+        and_rr(&mut code, 0, 1);
+        shl_ri(&mut code, 0, 6);
+        add_rr(&mut code, 0, 3);
+        mov_rr(&mut code, 6, 0); // rsi = mix address
+
+        for instr in &prog.program {
+            let dst = (instr.dst as usize % 8) as u8;
+            let src = (instr.src as usize % 8) as u8;
+            let ty = SsType::from_u8(instr.opcode).unwrap_or(SsType::IXOR_R);
+            match ty {
+                SsType::ISUB_R => sub_rr(&mut code, REG_R[dst as usize], REG_R[src as usize]),
+                SsType::IXOR_R => xor_rr(&mut code, REG_R[dst as usize], REG_R[src as usize]),
+                SsType::IADD_RS => lea_sib(&mut code, REG_R[dst as usize], REG_R[dst as usize], REG_R[src as usize], 1 << instr.mod_shift(), 0),
+                SsType::IMUL_R => imul_rr(&mut code, REG_R[dst as usize], REG_R[src as usize]),
+                SsType::IROR_C => ror_i8(&mut code, REG_R[dst as usize], (instr.imm32 & 63) as u8),
+                SsType::IADD_C7 | SsType::IADD_C8 | SsType::IADD_C9 => add_ri32(&mut code, REG_R[dst as usize], instr.imm32 as i32),
+                SsType::IXOR_C7 | SsType::IXOR_C8 | SsType::IXOR_C9 => xor_ri32(&mut code, REG_R[dst as usize], instr.imm32 as i32),
+                SsType::IMULH_R => {
+                    let d = REG_R[dst as usize];
+                    mov_rr(&mut code, 0, d);
+                    code.emit8(rex(true, 0, 0, REG_R[src as usize]));
+                    code.emit8(0xf7);
+                    code.emit8(0xe0 | (REG_R[src as usize] & 7));
+                    mov_rr(&mut code, d, 2);
+                }
+                SsType::ISMULH_R => {
+                    let d = REG_R[dst as usize];
+                    mov_rr(&mut code, 0, d);
+                    code.emit8(rex(true, 0, 0, REG_R[src as usize]));
+                    code.emit8(0xf7);
+                    code.emit8(0xe8 | (REG_R[src as usize] & 7));
+                    mov_rr(&mut code, d, 2);
+                }
+                SsType::IMUL_RCP => {
+                    let rcp = cache.reciprocals[instr.imm32 as usize];
+                    mov_ri64(&mut code, 0, rcp);
+                    imul_rr(&mut code, REG_R[dst as usize], 0);
+                }
+            }
+        }
+        // r8..r15 ^= mix block at [rsi]
+        for q in 0..8u8 {
+            xor_rm(&mut code, REG_R[q as usize], 6, (q * 8) as i32);
+        }
+        // register_value = r[addr_reg]
+        let addr = REG_R[prog.addr_reg % 8];
+        mov_rr(&mut code, 7, addr);
+    }
+
+    for q in 0..8u8 {
+        mov_mr(&mut code, 5, (q * 8) as i32, REG_R[q as usize]);
+    }
+    pop_r(&mut code, 15);
+    pop_r(&mut code, 14);
+    pop_r(&mut code, 13);
+    pop_r(&mut code, 12);
+    pop_r(&mut code, 5);
+    pop_r(&mut code, 3);
+    ret(&mut code);
+    if !code.make_executable() {
+        return None;
+    }
+    Some(code)
+}
