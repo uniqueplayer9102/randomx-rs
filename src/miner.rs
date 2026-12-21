@@ -2,7 +2,7 @@
 
 use crate::dataset::Memory;
 use crate::vm::{calculate_hash, Vm};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Count the leading zero bits of a 32-byte hash (big-endian-ish: byte 0 first).
 pub fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
@@ -51,6 +51,21 @@ pub fn hash_batch(flags: u32, memory: &Memory, inputs: &[Vec<u8>], threads: usiz
     out
 }
 
+/// Live counters a caller can peek at while `mine_range_progress` runs.
+pub struct MineProgress {
+    pub hashed: AtomicU64,
+    pub stop: AtomicBool,
+}
+
+impl MineProgress {
+    pub fn new() -> MineProgress {
+        MineProgress {
+            hashed: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+        }
+    }
+}
+
 /// Search `start..start+count` nonces for one whose hash has at least
 /// `target_bits` leading zero bits. Workers stop early once a hit is found;
 /// the result is the lowest nonce found by whoever got there first.
@@ -62,8 +77,22 @@ pub fn mine_range(
     target_bits: u32,
     threads: usize,
 ) -> Option<(u64, [u8; 32])> {
+    let progress = MineProgress::new();
+    mine_range_progress(flags, memory, start, count, target_bits, threads, &progress)
+}
+
+/// Same as `mine_range`, but bumps `progress.hashed` on every nonce and quits
+/// when `progress.stop` is set (so a caller can print a hashrate or abort).
+pub fn mine_range_progress(
+    flags: u32,
+    memory: &Memory,
+    start: u64,
+    count: u64,
+    target_bits: u32,
+    threads: usize,
+    progress: &MineProgress,
+) -> Option<(u64, [u8; 32])> {
     let threads = (threads.max(1) as u64).min(count.max(1)) as usize;
-    let stop = AtomicBool::new(false);
     let winner: std::sync::Mutex<Option<(u64, [u8; 32])>> = std::sync::Mutex::new(None);
     let target_bits = target_bits.min(256);
     let per = (count + threads as u64 - 1) / threads as u64;
@@ -72,17 +101,18 @@ pub fn mine_range(
             let memory = memory.clone();
             let first = start + w as u64 * per;
             let last = (first + per).min(start + count);
-            let stop = &stop;
+            let progress = &progress;
             let winner = &winner;
             scope.spawn(move || {
                 let mut vm = Vm::new(flags);
                 for nonce in first..last {
-                    if stop.load(Ordering::Relaxed) {
+                    if progress.stop.load(Ordering::Relaxed) {
                         return;
                     }
                     let h = calculate_hash(&mut vm, &memory, &nonce.to_le_bytes());
+                    progress.hashed.fetch_add(1, Ordering::Relaxed);
                     if leading_zero_bits(&h) >= target_bits {
-                        stop.store(true, Ordering::Relaxed);
+                        progress.stop.store(true, Ordering::Relaxed);
                         let mut slot = winner.lock().unwrap();
                         if slot.map_or(true, |(n, _)| nonce < n) {
                             *slot = Some((nonce, h));
@@ -93,8 +123,7 @@ pub fn mine_range(
             });
         }
     });
-    let res = winner.into_inner().unwrap();
-    res
+    winner.into_inner().unwrap()
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@
 //!   --dataset-file P   load a dataset written by `build-dataset`
 //!   build-dataset [threads] [path]  initialize and save the dataset
 
-use randomx_rs::miner::{leading_zero_bits, mine_range};
+use randomx_rs::miner::{leading_zero_bits, mine_range_progress, MineProgress};
 use randomx_rs::stratum::{self, Config as StratumConfig, Shared};
 use randomx_rs::{
     calculate_commitment, calculate_hash, Cache, Dataset, Memory, Vm, FLAG_V2,
@@ -228,17 +228,55 @@ fn main() {
         "mine" => {
             let target_bits: u32 = rest.get(1).and_then(|v| v.parse().ok()).unwrap_or(16).min(256);
             let limit: u64 = rest.get(2).and_then(|v| v.parse().ok()).unwrap_or(100_000);
+            let nonce_start: u64 = rest.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
             let memory = build_memory(&opts);
-            let start = Instant::now();
-            match mine_range(opts.flags, &memory, 0, limit, target_bits, opts.threads) {
+            let t0 = Instant::now();
+            let progress = Arc::new(MineProgress::new());
+            let reporter = {
+                let progress = progress.clone();
+                let t0 = t0;
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if progress.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let hashed = progress.hashed.load(std::sync::atomic::Ordering::Relaxed);
+                    let el = t0.elapsed().as_secs_f64();
+                    if hashed > 0 && el >= 1.0 {
+                        eprint!("\r{} hashed, {:.1} H/s", hashed, hashed as f64 / el);
+                    }
+                })
+            };
+            let result = mine_range_progress(
+                opts.flags,
+                &memory,
+                nonce_start,
+                limit,
+                target_bits,
+                opts.threads,
+                &progress,
+            );
+            progress.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = reporter.join();
+            eprintln!();
+            match result {
                 Some((nonce, hash)) => println!(
-                    "found nonce {} -> {} ({} leading zero bits in {:.1}s)",
+                    "found nonce {} -> {} ({} leading zero bits in {:.1}s, at {:.1} H/s)",
                     nonce,
                     randomx_rs::hex(&hash),
                     leading_zero_bits(&hash),
-                    start.elapsed().as_secs_f64()
+                    t0.elapsed().as_secs_f64(),
+                    progress.hashed.load(std::sync::atomic::Ordering::Relaxed) as f64
+                        / t0.elapsed().as_secs_f64().max(1e-9),
                 ),
-                None => println!("no match in {} nonces ({:.1}s)", limit, start.elapsed().as_secs_f64()),
+                None => println!(
+                    "no match in {} nonces from {} ({:.1}s, {:.1} H/s)",
+                    limit,
+                    nonce_start,
+                    t0.elapsed().as_secs_f64(),
+                    progress.hashed.load(std::sync::atomic::Ordering::Relaxed) as f64
+                        / t0.elapsed().as_secs_f64().max(1e-9),
+                ),
             }
         }
         "stratum" => {
