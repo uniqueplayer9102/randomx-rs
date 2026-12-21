@@ -105,19 +105,42 @@ pub fn mine_range_progress(
             let winner = &winner;
             scope.spawn(move || {
                 let mut vm = Vm::new(flags);
-                for nonce in first..last {
-                    if progress.stop.load(Ordering::Relaxed) {
-                        return;
+                let mut nonce = first;
+                // Batched path: the scratchpad refill for nonce N happens while
+                // hashing nonce N-1, so a hit on N-1 is reported when we are
+                // already working on N. A nonce of the same value is never
+                // hashed twice because we report the *previous* nonce.
+                if nonce < last {
+                    crate::vm::calculate_hash_first(&mut vm, &nonce.to_le_bytes());
+                    let mut pending_nonce = nonce;
+                    let mut out = [0u8; 32];
+                    nonce += 1;
+                    while nonce < last {
+                        if progress.stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        crate::vm::calculate_hash_next(&mut vm, &memory, &nonce.to_le_bytes(), &mut out);
+                        progress.hashed.fetch_add(1, Ordering::Relaxed);
+                        if leading_zero_bits(&out) >= target_bits {
+                            progress.stop.store(true, Ordering::Relaxed);
+                            let mut slot = winner.lock().unwrap();
+                            if slot.map_or(true, |(n, _)| pending_nonce < n) {
+                                *slot = Some((pending_nonce, out));
+                            }
+                            return;
+                        }
+                        pending_nonce = nonce;
+                        nonce += 1;
                     }
-                    let h = calculate_hash(&mut vm, &memory, &nonce.to_le_bytes());
+                    // finish the last pending nonce
+                    crate::vm::calculate_hash_last(&mut vm, &memory, &mut out);
                     progress.hashed.fetch_add(1, Ordering::Relaxed);
-                    if leading_zero_bits(&h) >= target_bits {
+                    if leading_zero_bits(&out) >= target_bits {
                         progress.stop.store(true, Ordering::Relaxed);
                         let mut slot = winner.lock().unwrap();
-                        if slot.map_or(true, |(n, _)| nonce < n) {
-                            *slot = Some((nonce, h));
+                        if slot.map_or(true, |(n, _)| pending_nonce < n) {
+                            *slot = Some((pending_nonce, out));
                         }
-                        return;
                     }
                 }
             });
