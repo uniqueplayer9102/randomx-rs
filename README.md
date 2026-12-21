@@ -50,7 +50,7 @@ Argon2 fill / 2 GiB init (`Cache::save_to_file`, `Dataset::save_to_file`).
 - `src/hugepages.rs` — Linux MADV_HUGEPAGE hints
 - `src/bin/rxminer.rs` — CLI
 - `tests/vectors.rs` — reference known-answer tests
-- `examples/` — debugging helpers used to diff intermediate state against the C++ reference
+- `examples/diff_ref.rs` — dump program/ss/rng/state to diff against the C++ reference
 
 ## CLI
 
@@ -77,9 +77,10 @@ dataset in memory, `--cache-file` loads/saves the 256 MiB cache.
 1. **JIT coverage**: x86-64 only (other targets fall back to the interpreter),
    and the JIT is recompiled per `run()` (~160 µs for ~256 instructions).
 2. **Miner**: `rxminer stratum` speaks a small subset of the Stratum protocol
-   (login, job, keepalive, submit) over plaintext TCP; there is no TLS, no
-   NiceHash-style extranonce, and no GPU hasher. The nonce is written at
-   byte 39 of the blob (CryptoNight layout).
+   (login, job, keepalive, submit) over plaintext TCP, with automatic reconnect
+   and exponential backoff; there is no TLS, no NiceHash-style extranonce, and
+   no GPU hasher. The nonce is written at byte 39 of the blob (CryptoNight
+   layout). `mine [bits] [max_nonce] [start_nonce]` prints a live hashrate.
 3. **V2 soft-AES**: the F/E mix in the JIT uses hardware AES (`aesenc`/`aesdec`),
    like the interpreter's AES-NI path.
 
