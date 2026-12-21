@@ -190,9 +190,171 @@ pub const AES_HASH_1R_XKEY: [Block; 2] = [
     Block([0xd1, 0x63, 0xb2, 0x61, 0x3c, 0xe0, 0xf4, 0x51, 0xc6, 0x43, 0x10, 0xee, 0x9b, 0xf9, 0x18, 0xed]),
 ];
 
+
+// ---------------------------------------------------------------------------
+// Fast AES-NI paths: the generic Block-based loops above dispatch through
+// `aesenc()` on every single round, which costs a OnceLock check + memory
+// operands per AES op. These intrinsic versions keep state in XMM registers
+// and are an order of magnitude faster for the 2 MiB scratchpad passes.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn fill_aes_1r_hw(state: &mut [Block; 4], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let k = &AES_GEN_1R_KEYS;
+    let k0 = _mm_loadu_si128(k[0].0.as_ptr() as *const __m128i);
+    let k1 = _mm_loadu_si128(k[1].0.as_ptr() as *const __m128i);
+    let k2 = _mm_loadu_si128(k[2].0.as_ptr() as *const __m128i);
+    let k3 = _mm_loadu_si128(k[3].0.as_ptr() as *const __m128i);
+    let mut s0 = _mm_loadu_si128(state[0].0.as_ptr() as *const __m128i);
+    let mut s1 = _mm_loadu_si128(state[1].0.as_ptr() as *const __m128i);
+    let mut s2 = _mm_loadu_si128(state[2].0.as_ptr() as *const __m128i);
+    let mut s3 = _mm_loadu_si128(state[3].0.as_ptr() as *const __m128i);
+    let ptr = out.as_mut_ptr();
+    let mut off = 0usize;
+    while off < out.len() {
+        s0 = _mm_aesdec_si128(s0, k0);
+        s1 = _mm_aesenc_si128(s1, k1);
+        s2 = _mm_aesdec_si128(s2, k2);
+        s3 = _mm_aesenc_si128(s3, k3);
+        let p = ptr.add(off);
+        _mm_storeu_si128(p as *mut __m128i, s0);
+        _mm_storeu_si128(p.add(16) as *mut __m128i, s1);
+        _mm_storeu_si128(p.add(32) as *mut __m128i, s2);
+        _mm_storeu_si128(p.add(48) as *mut __m128i, s3);
+        off += 64;
+    }
+    _mm_storeu_si128(state[0].0.as_mut_ptr() as *mut __m128i, s0);
+    _mm_storeu_si128(state[1].0.as_mut_ptr() as *mut __m128i, s1);
+    _mm_storeu_si128(state[2].0.as_mut_ptr() as *mut __m128i, s2);
+    _mm_storeu_si128(state[3].0.as_mut_ptr() as *mut __m128i, s3);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn fill_aes_4r_hw(state: &[Block; 4], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let karr: Vec<__m128i> = AES_GEN_4R_KEYS
+        .iter()
+        .map(|b| _mm_loadu_si128(b.0.as_ptr() as *const __m128i))
+        .collect();
+    let mut s0 = _mm_loadu_si128(state[0].0.as_ptr() as *const __m128i);
+    let mut s1 = _mm_loadu_si128(state[1].0.as_ptr() as *const __m128i);
+    let mut s2 = _mm_loadu_si128(state[2].0.as_ptr() as *const __m128i);
+    let mut s3 = _mm_loadu_si128(state[3].0.as_ptr() as *const __m128i);
+    let ptr = out.as_mut_ptr();
+    let mut off = 0usize;
+    while off < out.len() {
+        for i in 0..4 {
+            s0 = _mm_aesdec_si128(s0, karr[i]);
+            s1 = _mm_aesenc_si128(s1, karr[i]);
+            s2 = _mm_aesdec_si128(s2, karr[4 + i]);
+            s3 = _mm_aesenc_si128(s3, karr[4 + i]);
+        }
+        let p = ptr.add(off);
+        _mm_storeu_si128(p as *mut __m128i, s0);
+        _mm_storeu_si128(p.add(16) as *mut __m128i, s1);
+        _mm_storeu_si128(p.add(32) as *mut __m128i, s2);
+        _mm_storeu_si128(p.add(48) as *mut __m128i, s3);
+        off += 64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hash_aes_1r_hw(input: &[u8], out: &mut [u8; 64]) {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm_loadu_si128(AES_HASH_1R_STATE[0].0.as_ptr() as *const __m128i);
+    let mut s1 = _mm_loadu_si128(AES_HASH_1R_STATE[1].0.as_ptr() as *const __m128i);
+    let mut s2 = _mm_loadu_si128(AES_HASH_1R_STATE[2].0.as_ptr() as *const __m128i);
+    let mut s3 = _mm_loadu_si128(AES_HASH_1R_STATE[3].0.as_ptr() as *const __m128i);
+    let ptr = input.as_ptr();
+    let mut off = 0usize;
+    while off < input.len() {
+        let p = ptr.add(off);
+        s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(p as *const __m128i));
+        s1 = _mm_aesdec_si128(s1, _mm_loadu_si128(p.add(16) as *const __m128i));
+        s2 = _mm_aesenc_si128(s2, _mm_loadu_si128(p.add(32) as *const __m128i));
+        s3 = _mm_aesdec_si128(s3, _mm_loadu_si128(p.add(48) as *const __m128i));
+        off += 64;
+    }
+    for xk in &AES_HASH_1R_XKEY {
+        let k = _mm_loadu_si128(xk.0.as_ptr() as *const __m128i);
+        s0 = _mm_aesenc_si128(s0, k);
+        s1 = _mm_aesdec_si128(s1, k);
+        s2 = _mm_aesenc_si128(s2, k);
+        s3 = _mm_aesdec_si128(s3, k);
+    }
+    let o = out.as_mut_ptr();
+    _mm_storeu_si128(o as *mut __m128i, s0);
+    _mm_storeu_si128(o.add(16) as *mut __m128i, s1);
+    _mm_storeu_si128(o.add(32) as *mut __m128i, s2);
+    _mm_storeu_si128(o.add(48) as *mut __m128i, s3);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hash_and_fill_1r_hw(scratchpad: &mut [u8], hash_out: &mut [u8; 64], fill_state: &mut [Block; 4]) {
+    use std::arch::x86_64::*;
+    let k = &AES_GEN_1R_KEYS;
+    let k0 = _mm_loadu_si128(k[0].0.as_ptr() as *const __m128i);
+    let k1 = _mm_loadu_si128(k[1].0.as_ptr() as *const __m128i);
+    let k2 = _mm_loadu_si128(k[2].0.as_ptr() as *const __m128i);
+    let k3 = _mm_loadu_si128(k[3].0.as_ptr() as *const __m128i);
+    let mut hs0 = _mm_loadu_si128(AES_HASH_1R_STATE[0].0.as_ptr() as *const __m128i);
+    let mut hs1 = _mm_loadu_si128(AES_HASH_1R_STATE[1].0.as_ptr() as *const __m128i);
+    let mut hs2 = _mm_loadu_si128(AES_HASH_1R_STATE[2].0.as_ptr() as *const __m128i);
+    let mut hs3 = _mm_loadu_si128(AES_HASH_1R_STATE[3].0.as_ptr() as *const __m128i);
+    let mut fs0 = _mm_loadu_si128(fill_state[0].0.as_ptr() as *const __m128i);
+    let mut fs1 = _mm_loadu_si128(fill_state[1].0.as_ptr() as *const __m128i);
+    let mut fs2 = _mm_loadu_si128(fill_state[2].0.as_ptr() as *const __m128i);
+    let mut fs3 = _mm_loadu_si128(fill_state[3].0.as_ptr() as *const __m128i);
+    let ptr = scratchpad.as_mut_ptr();
+    let mut off = 0usize;
+    while off < scratchpad.len() {
+        let p = ptr.add(off);
+        hs0 = _mm_aesenc_si128(hs0, _mm_loadu_si128(p as *const __m128i));
+        hs1 = _mm_aesdec_si128(hs1, _mm_loadu_si128(p.add(16) as *const __m128i));
+        hs2 = _mm_aesenc_si128(hs2, _mm_loadu_si128(p.add(32) as *const __m128i));
+        hs3 = _mm_aesdec_si128(hs3, _mm_loadu_si128(p.add(48) as *const __m128i));
+
+        fs0 = _mm_aesdec_si128(fs0, k0);
+        fs1 = _mm_aesenc_si128(fs1, k1);
+        fs2 = _mm_aesdec_si128(fs2, k2);
+        fs3 = _mm_aesenc_si128(fs3, k3);
+        _mm_storeu_si128(p as *mut __m128i, fs0);
+        _mm_storeu_si128(p.add(16) as *mut __m128i, fs1);
+        _mm_storeu_si128(p.add(32) as *mut __m128i, fs2);
+        _mm_storeu_si128(p.add(48) as *mut __m128i, fs3);
+        off += 64;
+    }
+    _mm_storeu_si128(fill_state[0].0.as_mut_ptr() as *mut __m128i, fs0);
+    _mm_storeu_si128(fill_state[1].0.as_mut_ptr() as *mut __m128i, fs1);
+    _mm_storeu_si128(fill_state[2].0.as_mut_ptr() as *mut __m128i, fs2);
+    _mm_storeu_si128(fill_state[3].0.as_mut_ptr() as *mut __m128i, fs3);
+    for xk in &AES_HASH_1R_XKEY {
+        let key = _mm_loadu_si128(xk.0.as_ptr() as *const __m128i);
+        hs0 = _mm_aesenc_si128(hs0, key);
+        hs1 = _mm_aesdec_si128(hs1, key);
+        hs2 = _mm_aesenc_si128(hs2, key);
+        hs3 = _mm_aesdec_si128(hs3, key);
+    }
+    let o = hash_out.as_mut_ptr();
+    _mm_storeu_si128(o as *mut __m128i, hs0);
+    _mm_storeu_si128(o.add(16) as *mut __m128i, hs1);
+    _mm_storeu_si128(o.add(32) as *mut __m128i, hs2);
+    _mm_storeu_si128(o.add(48) as *mut __m128i, hs3);
+}
+
 /// AesGenerator1R: fill `out` (multiple of 64 bytes) from `state`, updating `state`.
 pub fn fill_aes_1r_x4(state: &mut [Block; 4], out: &mut [u8]) {
     assert_eq!(out.len() % 64, 0);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_aes() {
+        unsafe { fill_aes_1r_hw(state, out) };
+        return;
+    }
     let k = &AES_GEN_1R_KEYS;
     let mut s = *state;
     for chunk in out.chunks_exact_mut(64) {
@@ -211,6 +373,11 @@ pub fn fill_aes_1r_x4(state: &mut [Block; 4], out: &mut [u8]) {
 /// AesGenerator4R: fill `out` (multiple of 64 bytes) from `state`.
 pub fn fill_aes_4r_x4(state: &[Block; 4], out: &mut [u8]) {
     assert_eq!(out.len() % 64, 0);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_aes() {
+        unsafe { fill_aes_4r_hw(state, out) };
+        return;
+    }
     let k = &AES_GEN_4R_KEYS;
     let mut s = *state;
     for chunk in out.chunks_exact_mut(64) {
@@ -230,6 +397,11 @@ pub fn fill_aes_4r_x4(state: &[Block; 4], out: &mut [u8]) {
 /// AesHash1R: 512-bit fingerprint of `input` (multiple of 64 bytes).
 pub fn hash_aes_1r_x4(input: &[u8], out: &mut [u8; 64]) {
     assert_eq!(input.len() % 64, 0);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_aes() {
+        unsafe { hash_aes_1r_hw(input, out) };
+        return;
+    }
     let mut s = AES_HASH_1R_STATE;
     for chunk in input.chunks_exact(64) {
         let k0 = Block(chunk[0..16].try_into().unwrap());
@@ -257,6 +429,11 @@ pub fn hash_aes_1r_x4(input: &[u8], out: &mut [u8; 64]) {
 /// from `fill_state`.
 pub fn hash_and_fill_aes_1r_x4(scratchpad: &mut [u8], hash_out: &mut [u8; 64], fill_state: &mut [Block; 4]) {
     assert_eq!(scratchpad.len() % 64, 0);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_aes() {
+        unsafe { hash_and_fill_1r_hw(scratchpad, hash_out, fill_state) };
+        return;
+    }
     let mut hs = AES_HASH_1R_STATE;
     let k = &AES_GEN_1R_KEYS;
     let mut fs = *fill_state;
