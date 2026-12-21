@@ -128,6 +128,9 @@ pub struct Cache {
     pub reciprocals: Vec<u64>,
     /// Pre-decoded superscalar programs, index-aligned with `programs`.
     pub compiled: Vec<Vec<SsOp>>,
+    /// Native-compiled superscalar programs, index-aligned with `programs`.
+    /// Empty when the JIT could not be used (non-x86_64 or mmap failure).
+    pub jitted: Vec<crate::jit::JitCode>,
     pub key: Vec<u8>,
 }
 
@@ -152,7 +155,11 @@ impl Cache {
             programs.push(prog);
         }
         let decoded: Vec<Vec<SsOp>> = programs.iter().map(|p| decode_ss(p, &reciprocals)).collect();
-        Cache { memory, programs, reciprocals, compiled: decoded, key: key.to_vec() }
+        let jitted: Vec<crate::jit::JitCode> = programs
+            .iter()
+            .filter_map(|p| crate::jit::compile_superscalar(p, &reciprocals))
+            .collect();
+        Cache { memory, programs, reciprocals, compiled: decoded, jitted, key: key.to_vec() }
     }
 
     /// Save the 256 MiB Argon2 memory, superscalar programs and reciprocals
@@ -268,7 +275,11 @@ impl Cache {
             reciprocals.push(u64::from_le_bytes(u64buf));
         }
         let decoded: Vec<Vec<SsOp>> = programs.iter().map(|p| decode_ss(p, &reciprocals)).collect();
-        Some(Cache { memory, programs, reciprocals, compiled: decoded, key: key.to_vec() })
+        let jitted: Vec<crate::jit::JitCode> = programs
+            .iter()
+            .filter_map(|p| crate::jit::compile_superscalar(p, &reciprocals))
+            .collect();
+        Some(Cache { memory, programs, reciprocals, compiled: decoded, jitted, key: key.to_vec() })
     }
 
     /// Byte view of the first `n` bytes of the cache memory.
@@ -292,9 +303,17 @@ impl Cache {
         rl[6] = r0 ^ ADD6;
         rl[7] = r0 ^ ADD7;
         let mut register_value = item_number;
+        let use_jit = self.jitted.len() == CACHE_ACCESSES;
         for i in 0..CACHE_ACCESSES {
             let mix = self.item_ptr(register_value & (CACHE_ITEMS - 1));
-            run_ss(&mut rl, &self.compiled[i]);
+            if use_jit {
+                // SAFETY: jitted[i] was compiled from programs[i] by
+                // compile_superscalar and takes one *mut [u64; 8] argument.
+                let f: extern "C" fn(*mut [u64; 8]) = unsafe { std::mem::transmute(self.jitted[i].as_ptr()) };
+                f(&mut rl);
+            } else {
+                run_ss(&mut rl, &self.compiled[i]);
+            }
             for q in 0..8 {
                 rl[q] ^= mix[q];
             }

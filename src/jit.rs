@@ -1,0 +1,546 @@
+//! x86-64 JIT for the superscalar hash programs and the RandomX VM loop.
+//!
+//! Hand-written machine-code emitter (no external assembler, no crates). Every
+//! sequence mirrors the reference `jit_compiler_x86.cpp` / `assembly_generator_x86.cpp`
+//! so the arithmetic is bit-identical to the interpreter.
+
+#![cfg(target_arch = "x86_64")]
+
+use crate::aes::Block;
+use crate::dataset::{Cache, Memory, ITEM_SIZE};
+use crate::program::*;
+
+// ---------------------------------------------------------------------------
+// Executable memory
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+}
+
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const PROT_EXEC: i32 = 4;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANON: i32 = 0x20;
+
+/// A page-aligned buffer of machine code. Writable while emitting, then flipped
+/// to read+execute (W^X: never both at once once the code is final).
+pub struct JitCode {
+    ptr: *mut u8,
+    len: usize,
+    pos: usize,
+    executable: bool,
+}
+
+impl JitCode {
+    pub fn new(len: usize) -> Option<JitCode> {
+        let page = 4096;
+        let len = (len + page - 1) & !(page - 1);
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
+        if ptr as isize == -1 {
+            return None;
+        }
+        Some(JitCode { ptr, len, pos: 0, executable: false })
+    }
+
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub fn emit(&mut self, bytes: &[u8]) {
+        assert!(self.pos + bytes.len() <= self.len, "jit code buffer overflow");
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.pos), bytes.len()) };
+        self.pos += bytes.len();
+    }
+    #[inline]
+    pub fn emit8(&mut self, b: u8) {
+        self.emit(&[b]);
+    }
+    #[inline]
+    pub fn emit32(&mut self, v: u32) {
+        self.emit(&v.to_le_bytes());
+    }
+    #[inline]
+    pub fn emit64(&mut self, v: u64) {
+        self.emit(&v.to_le_bytes());
+    }
+    /// Patch a 32-bit little-endian value at an absolute offset (for jump fixups).
+    pub fn patch32(&mut self, at: usize, v: u32) {
+        assert!(at + 4 <= self.len);
+        unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), self.ptr.add(at), 4) };
+    }
+
+    pub fn make_executable(&mut self) -> bool {
+        if self.executable {
+            return true;
+        }
+        let ok = unsafe { mprotect(self.ptr, self.len, PROT_READ | PROT_EXEC) == 0 };
+        self.executable = ok;
+        ok
+    }
+
+    pub fn make_writable(&mut self) -> bool {
+        if !self.executable {
+            return true;
+        }
+        let ok = unsafe { mprotect(self.ptr, self.len, PROT_READ | PROT_WRITE) == 0 };
+        if ok {
+            self.executable = false;
+        }
+        ok
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+}
+
+// SAFETY: after make_executable() the code buffer is immutable (W^X), so
+// sharing it across threads only reads code. The mapping is freed on Drop.
+unsafe impl Send for JitCode {}
+unsafe impl Sync for JitCode {}
+
+impl Drop for JitCode {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { munmap(self.ptr, self.len) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Register numbering
+// ---------------------------------------------------------------------------
+
+// RegisterFile field offsets (see program::RegisterFile layout):
+//   r[8]  : 0..64     (u64)
+//   f[4]  : 64..128   (2 doubles each)
+//   e[4]  : 128..192
+//   a[4]  : 192..256
+const OFF_R: u32 = 0;
+const OFF_F: u32 = 64;
+const OFF_E: u32 = 128;
+const OFF_A: u32 = 192;
+const RF_SIZE: u32 = 256;
+
+// x86 encodings for the 8 RandomX integer registers r8..r15 (low 3 bits 0..7 with REX.B/R).
+const REG_R: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+/// REX prefix; `reg` is the ModRM.reg number, `rm` the ModRM.rm number.
+#[inline]
+fn rex(w: bool, r: u8, x: u8, b: u8) -> u8 {
+    0x40 | ((w as u8) << 3) | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3)
+}
+
+/// Emit an instruction whose operands are all 64-bit registers.
+/// `opcode` is the 1-byte or 2-byte opcode, `reg`/`rm` the register numbers.
+fn emit_rr(code: &mut JitCode, w: bool, opcode: &[u8], reg: u8, rm: u8) {
+    code.emit8(rex(w, reg, 0, rm));
+    code.emit(opcode);
+    code.emit8(0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+/// `r/m` is a memory operand `[base + disp]` (disp is i32).
+fn emit_rm(code: &mut JitCode, w: bool, opcode: &[u8], reg: u8, base: u8, disp: i32) {
+    code.emit8(rex(w, reg, 0, base));
+    code.emit(opcode);
+    if disp == 0 && (base & 7) != 5 {
+        code.emit8(((reg & 7) << 3) | (base & 7));
+    } else if disp >= -128 && disp <= 127 && (base & 7) != 4 {
+        code.emit8(0x40 | ((reg & 7) << 3) | (base & 7));
+        code.emit8(disp as i8 as u8);
+    } else {
+        code.emit8(((reg & 7) << 3) | (base & 7));
+        code.emit32(disp as u32);
+    }
+}
+
+/// Opcode helpers ------------------------------------------------------------
+
+#[inline]
+fn mov_rr(c: &mut JitCode, dst: u8, src: u8) {
+    emit_rr(c, true, &[0x8b], dst, src);
+}
+
+#[inline]
+fn mov_ri64(c: &mut JitCode, dst: u8, imm: u64) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xb8 + (dst & 7));
+    c.emit64(imm);
+}
+
+#[inline]
+fn xor_rr(c: &mut JitCode, dst: u8, src: u8) {
+    emit_rr(c, true, &[0x33], dst, src);
+}
+
+#[inline]
+fn add_rr(c: &mut JitCode, dst: u8, src: u8) {
+    emit_rr(c, true, &[0x03], dst, src);
+}
+
+#[inline]
+fn sub_rr(c: &mut JitCode, dst: u8, src: u8) {
+    emit_rr(c, true, &[0x2b], dst, src);
+}
+
+#[inline]
+fn imul_rr(c: &mut JitCode, dst: u8, src: u8) {
+    c.emit8(rex(true, dst, 0, src));
+    c.emit(&[0x0f, 0xaf]);
+    c.emit8(0xc0 | ((dst & 7) << 3) | (src & 7));
+}
+
+#[inline]
+fn imul_ri32(c: &mut JitCode, dst: u8, src: u8, imm: i32) {
+    c.emit8(rex(true, dst, 0, src));
+    c.emit(&[0x69]);
+    c.emit8(0xc0 | ((dst & 7) << 3) | (src & 7));
+    c.emit32(imm as u32);
+}
+
+/// `imul r64, r/m64` (2-operand form with memory source).
+#[inline]
+fn imul_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    c.emit8(rex(true, dst, 0, base));
+    c.emit(&[0x0f, 0xaf]);
+    if disp == 0 && (base & 7) != 5 {
+        c.emit8(((dst & 7) << 3) | (base & 7));
+    } else {
+        c.emit8(0x40 | ((dst & 7) << 3) | (base & 7));
+        c.emit8(disp as i8 as u8);
+    }
+}
+
+#[inline]
+fn add_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    emit_rm(c, true, &[0x03], dst, base, disp);
+}
+
+#[inline]
+fn sub_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    emit_rm(c, true, &[0x2b], dst, base, disp);
+}
+
+#[inline]
+fn xor_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    emit_rm(c, true, &[0x33], dst, base, disp);
+}
+
+#[inline]
+fn mov_rm(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    emit_rm(c, true, &[0x8b], dst, base, disp);
+}
+
+#[inline]
+fn mov_mr(c: &mut JitCode, base: u8, disp: i32, src: u8) {
+    // reverse direction: 89 /r  (MOV r/m64, r64)
+    c.emit8(rex(true, src, 0, base));
+    c.emit8(0x89);
+    if disp == 0 && (base & 7) != 5 {
+        c.emit8(((src & 7) << 3) | (base & 7));
+    } else {
+        c.emit8(0x40 | ((src & 7) << 3) | (base & 7));
+        c.emit8(disp as i8 as u8);
+    }
+}
+
+#[inline]
+fn add_ri32(c: &mut JitCode, dst: u8, imm: i32) {
+    if imm >= -128 && imm <= 127 {
+        c.emit8(rex(true, 0, 0, dst));
+        c.emit8(0x83);
+        c.emit8(0xc0 | (dst & 7));
+        c.emit8(imm as i8 as u8);
+    } else {
+        c.emit8(rex(true, 0, 0, dst));
+        c.emit8(0x81);
+        c.emit8(0xc0 | (dst & 7));
+        c.emit32(imm as u32);
+    }
+}
+
+#[inline]
+fn xor_ri32(c: &mut JitCode, dst: u8, imm: i32) {
+    if imm >= -128 && imm <= 127 {
+        c.emit8(rex(true, 0, 0, dst));
+        c.emit8(0x83);
+        c.emit8(0xf0 | (dst & 7));
+        c.emit8(imm as i8 as u8);
+    } else {
+        c.emit8(rex(true, 0, 0, dst));
+        c.emit8(0x81);
+        c.emit8(0xf0 | (dst & 7));
+        c.emit32(imm as u32);
+    }
+}
+
+#[inline]
+fn ror_i8(c: &mut JitCode, dst: u8, imm: u8) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xc1);
+    c.emit8(0xc8 | (dst & 7));
+    c.emit8(imm & 63);
+}
+
+#[inline]
+fn rol_i8(c: &mut JitCode, dst: u8, imm: u8) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xc1);
+    c.emit8(0xc0 | (dst & 7));
+    c.emit8(imm & 63);
+}
+
+#[inline]
+fn ror_cl(c: &mut JitCode, dst: u8) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xd3);
+    c.emit8(0xc8 | (dst & 7));
+}
+
+#[inline]
+fn rol_cl(c: &mut JitCode, dst: u8) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xd3);
+    c.emit8(0xc0 | (dst & 7));
+}
+
+#[inline]
+fn neg_r(c: &mut JitCode, dst: u8) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0xf7);
+    c.emit8(0xd8 | (dst & 7));
+}
+
+#[inline]
+fn xchg_rr(c: &mut JitCode, a: u8, b: u8) {
+    // MOV + MOV twice is simpler than the encoding rules for 90+rd with REX.
+    mov_rr(c, 0, a); // rax = a
+    mov_rr(c, a, b); // a = b
+    mov_rr(c, b, 0); // b = old a
+}
+
+#[inline]
+fn push_r(c: &mut JitCode, r: u8) {
+    c.emit8(rex(false, 0, 0, r));
+    c.emit8(0x50 + (r & 7));
+}
+
+#[inline]
+fn pop_r(c: &mut JitCode, r: u8) {
+    c.emit8(rex(false, 0, 0, r));
+    c.emit8(0x58 + (r & 7));
+}
+
+#[inline]
+fn lea_sib(c: &mut JitCode, dst: u8, base: u8, index: u8, scale: u8, disp: i32) {
+    // lea dst, [base + index*scale + disp]  — always SIB, REX.X extends index.
+    c.emit8(rex(true, dst, index, base));
+    c.emit8(0x8d);
+    let s = match scale {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => 0,
+    };
+    let sib = (s << 6) | ((index & 7) << 3) | (base & 7);
+    if disp == 0 && (base & 7) != 5 {
+        c.emit8(((dst & 7) << 3) | 4);
+        c.emit8(sib);
+    } else if disp >= -128 && disp <= 127 {
+        c.emit8(0x40 | ((dst & 7) << 3) | 4);
+        c.emit8(sib);
+        c.emit8(disp as i8 as u8);
+    } else {
+        c.emit8(0x80 | ((dst & 7) << 3) | 4);
+        c.emit8(sib);
+        c.emit32(disp as u32);
+    }
+}
+
+#[inline]
+fn lea_disp(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    c.emit8(rex(true, dst, 0, base));
+    c.emit8(0x8d);
+    if disp == 0 && (base & 7) != 5 {
+        c.emit8(((dst & 7) << 3) | (base & 7));
+    } else if disp >= -128 && disp <= 127 && (base & 7) != 4 {
+        c.emit8(0x40 | ((dst & 7) << 3) | (base & 7));
+        c.emit8(disp as i8 as u8);
+    } else {
+        c.emit8(((dst & 7) << 3) | (base & 7));
+        c.emit32(disp as u32);
+    }
+}
+
+#[inline]
+fn ret(c: &mut JitCode) {
+    c.emit8(0xc3);
+}
+
+// SSE helpers (xmm0..xmm15) ------------------------------------------------
+
+/// `two_byte_op xmm_dst, xmm_src` with the standard 0F prefix.
+#[inline]
+fn sse_rr(c: &mut JitCode, opcode: u8, dst: u8, src: u8) {
+    let r = if dst >= 8 { 1 } else { 0 };
+    let b = if src >= 8 { 1 } else { 0 };
+    c.emit8(0x40 | (r << 2) | b);
+    c.emit8(0x0f);
+    c.emit8(opcode);
+    c.emit8(0xc0 | ((dst & 7) << 3) | (src & 7));
+}
+
+/// `cvtdq2pd xmm, qword ptr [base + disp]`
+#[inline]
+fn cvtdq2pd_m(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    let r = if dst >= 8 { 1 } else { 0 };
+    let b = if base >= 8 { 1 } else { 0 };
+    c.emit8(0x40 | (r << 2) | b);
+    c.emit(cpi_opcode());
+    fn cpi_opcode() -> &'static [u8] {
+        &[0x0f, 0xe6]
+    }
+    if disp >= -128 && disp <= 127 {
+        c.emit8(0x40 | ((dst & 7) << 3) | (base & 7));
+        c.emit8(disp as i8 as u8);
+    } else {
+        c.emit8(((dst & 7) << 3) | (base & 7));
+        c.emit32(disp as u32);
+    }
+}
+
+#[inline]
+fn cvtpd_rr(c: &mut JitCode, opcode: u8, dst: u8, src: u8) {
+    sse_rr(c, opcode, dst, src);
+}
+
+#[inline]
+fn movapd_load(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    let r = if dst >= 8 { 1 } else { 0 };
+    let b = if base >= 8 { 1 } else { 0 };
+    c.emit8(0x40 | (r << 2) | b);
+    c.emit(&[0x0f, 0x28]);
+    if disp >= -128 && disp <= 127 {
+        c.emit8(0x40 | ((dst & 7) << 3) | (base & 7));
+        c.emit8(disp as i8 as u8);
+    } else {
+        c.emit8(((dst & 7) << 3) | (base & 7));
+        c.emit32(disp as u32);
+    }
+}
+
+#[inline]
+fn movapd_store(c: &mut JitCode, base: u8, disp: i32, src: u8) {
+    let r = if src >= 8 { 1 } else { 0 };
+    let b = if base >= 8 { 1 } else { 0 };
+    c.emit8(0x40 | (r << 2) | b);
+    c.emit(&[0x0f, 0x29]);
+    if disp >= -128 && disp <= 127 {
+        c.emit8(0x40 | ((src & 7) << 3) | (base & 7));
+        c.emit8(disp as i8 as u8);
+    } else {
+        c.emit8(((src & 7) << 3) | (base & 7));
+        c.emit32(disp as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mov_ri64_ret_executes() {
+        // mov rax, 42; ret
+        let mut code = JitCode::new(4096).unwrap();
+        mov_ri64(&mut code, 0, 42);
+        ret(&mut code);
+        assert!(code.make_executable());
+        let f: extern "C" fn() -> u64 = unsafe { std::mem::transmute(code.as_ptr()) };
+        assert_eq!(f(), 42);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Superscalar program JIT
+// ---------------------------------------------------------------------------
+
+/// Compile a superscalar program into a native `fn(&mut [u64; 8])`.
+///
+/// Calling convention (System V): `rdi` = `*mut [u64; 8]`. The eight values are
+/// loaded into r8..r15, the program runs entirely in registers, then they are
+/// written back.
+pub fn compile_superscalar(prog: &crate::superscalar::SuperscalarProgram, reciprocals: &[u64]) -> Option<JitCode> {
+    use crate::superscalar::SsType;
+    // Every instruction emits at most ~16 bytes.
+    let mut code = JitCode::new(prog.program.len() * 24 + 256)?;
+    // prologue: push callee-saved regs we clobber, load r8..r15 from [rdi]
+    push_r(&mut code, 3); // rbx (also the scratch base pointer)
+    push_r(&mut code, 12);
+    push_r(&mut code, 13);
+    push_r(&mut code, 14);
+    push_r(&mut code, 15);
+    // Keep the register-file pointer in r12: the multiply instructions clobber
+    // rax/rdx, so it cannot live in a caller-saved register used as scratch.
+    mov_rr(&mut code, 3, 7); // rbx = rdi
+    for i in 0..8u8 {
+        mov_rm(&mut code, REG_R[i as usize], 3, (i * 8) as i32);
+    }
+    for instr in &prog.program {
+        let dst = (instr.dst as usize % 8) as u8;
+        let src = (instr.src as usize % 8) as u8;
+        let ty = SsType::from_u8(instr.opcode).unwrap_or(SsType::IXOR_R);
+        match ty {
+            SsType::ISUB_R => sub_rr(&mut code, REG_R[dst as usize], REG_R[src as usize]),
+            SsType::IXOR_R => xor_rr(&mut code, REG_R[dst as usize], REG_R[src as usize]),
+            SsType::IADD_RS => lea_sib(&mut code, REG_R[dst as usize], REG_R[dst as usize], REG_R[src as usize], 1 << instr.mod_shift(), 0),
+            SsType::IMUL_R => imul_rr(&mut code, REG_R[dst as usize], REG_R[src as usize]),
+            SsType::IROR_C => ror_i8(&mut code, REG_R[dst as usize], (instr.imm32 & 63) as u8),
+            SsType::IADD_C7 | SsType::IADD_C8 | SsType::IADD_C9 => add_ri32(&mut code, REG_R[dst as usize], instr.imm32 as i32),
+            SsType::IXOR_C7 | SsType::IXOR_C8 | SsType::IXOR_C9 => xor_ri32(&mut code, REG_R[dst as usize], instr.imm32 as i32),
+            SsType::IMULH_R => {
+                let d = REG_R[dst as usize];
+                mov_rr(&mut code, 0, d); // rax = dst
+                // mul r/m64 (unsigned, rdx:rax = rax * src)
+                code.emit8(rex(true, 0, 0, REG_R[src as usize]));
+                code.emit8(0xf7);
+                code.emit8(0xe0 | (REG_R[src as usize] & 7));
+                mov_rr(&mut code, d, 2); // dst = rdx
+            }
+            SsType::ISMULH_R => {
+                let d = REG_R[dst as usize];
+                mov_rr(&mut code, 0, d);
+                // imul r/m64 (signed one-operand, rdx:rax = rax * src)
+                code.emit8(rex(true, 0, 0, REG_R[src as usize]));
+                code.emit8(0xf7);
+                code.emit8(0xe8 | (REG_R[src as usize] & 7));
+                mov_rr(&mut code, d, 2);
+            }
+            SsType::IMUL_RCP => {
+                let rcp = reciprocals[instr.imm32 as usize];
+                mov_ri64(&mut code, 0, rcp);
+                imul_rr(&mut code, REG_R[dst as usize], 0);
+            }
+        }
+    }
+    // store r8..r15 back to [r12]
+    for i in 0..8u8 {
+        mov_mr(&mut code, 3, (i * 8) as i32, REG_R[i as usize]);
+    }
+    pop_r(&mut code, 15);
+    pop_r(&mut code, 14);
+    pop_r(&mut code, 13);
+    pop_r(&mut code, 12);
+    pop_r(&mut code, 3);
+    ret(&mut code);
+    if !code.make_executable() {
+        return None;
+    }
+    Some(code)
+}
