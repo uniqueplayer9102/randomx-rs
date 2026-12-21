@@ -64,6 +64,7 @@ rxminer --key "test key 000" mine 16 100000 --threads 4
 rxminer --key "test key 000" --cache-file cache.bin --full bench 2
 rxminer --key "test key 000" build-dataset dataset.bin 8
 rxminer --key "test key 000" --dataset-file dataset.bin bench 2
+rxminer --threads 4 stratum pool.example.org:3333 <wallet-or-worker> x
 ```
 
 Inputs that are even-length hex are decoded as bytes; anything else is UTF-8
@@ -75,7 +76,10 @@ dataset in memory, `--cache-file` loads/saves the 256 MiB cache.
 
 1. **JIT coverage**: x86-64 only (other targets fall back to the interpreter),
    and the JIT is recompiled per `run()` (~160 µs for ~256 instructions).
-2. **Miner**: `rxminer` has no stratum client; there is no GPU hasher.
+2. **Miner**: `rxminer stratum` speaks a small subset of the Stratum protocol
+   (login, job, keepalive, submit) over plaintext TCP; there is no TLS, no
+   NiceHash-style extranonce, and no GPU hasher. The nonce is written at
+   byte 39 of the blob (CryptoNight layout).
 3. **V2 soft-AES**: the F/E mix in the JIT uses hardware AES (`aesenc`/`aesdec`),
    like the interpreter's AES-NI path.
 
