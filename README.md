@@ -4,7 +4,7 @@ Pure-Rust, dependency-free implementation of [RandomX](https://github.com/tevado
 
 ## Status
 
-All official RandomX test vectors pass:
+All official RandomX test vectors pass, and the x86-64 JIT produces the same hashes as the interpreter for every program iteration.
 
 - Blake2b / Blake2b-long
 - AES round primitives (AES-NI + software fallback, identical results)
@@ -15,7 +15,24 @@ All official RandomX test vectors pass:
 - Dataset item generation (matches reference item hashes)
 - End-to-end hash vectors for both v1 and v2 (`hash_vectors_v1`, `hash_vectors_v2`)
 
-The interpreter VM is verified instruction-by-instruction against the reference for all 2048 program iterations.
+## Performance
+
+A small hand-written x86-64 JIT (`src/jit.rs`, `src/jit_vm.rs`) compiles the hot
+paths to native code with no external crates:
+
+- the 8 superscalar hash programs (`compile_superscalar`),
+- the whole dataset-item function (`compile_dataset_item`), and
+- the 2048-iteration VM program loop (`compile_vm`).
+
+Light-mode hashing (recomputing dataset items on the fly) runs at about
+**24 H/s** on one core, up from ~1.9 H/s for the plain interpreter. Full-dataset
+mode does about **30 ms per hash** (~33 H/s). `Vm::disable_jit` / `Vm::execute`
+force the interpreter, and the unit tests check that both paths agree bit for
+bit on the official vectors (v1 and v2).
+
+Huge pages are requested for the dataset and cache (`madvise(MADV_HUGEPAGE)`),
+and a cache or dataset can be saved to disk and loaded back to skip the
+Argon2 fill / 2 GiB init (`Cache::save_to_file`, `Dataset::save_to_file`).
 
 ## Layout
 
@@ -24,30 +41,46 @@ The interpreter VM is verified instruction-by-instruction against the reference 
 - `src/argon2.rs` — Argon2d memory fill
 - `src/superscalar.rs` — SuperscalarHash generator + executor
 - `src/program.rs` — program generation (AesGenerator4R), register file, FP conversions
-- `src/dataset.rs` — Cache and Dataset (with pre-decoded superscalar programs)
-- `src/vm.rs` — bytecode interpreter VM (`calculate_hash`, `Vm`, `FLAG_V2`)
-- `src/bin/rxminer.rs` — CLI: `hash`, `verify`, `commit`, `bench`
+- `src/dataset.rs` — Cache and Dataset (pre-decoded + JIT programs, huge pages, save/load)
+- `src/vm.rs` — interpreter VM and `calculate_hash` / `calculate_hash_first/next/last`
+- `src/jit.rs` — x86-64 emitter + superscalar and dataset-item JIT
+- `src/jit_vm.rs` — x86-64 JIT for the VM program loop
+- `src/miner.rs` — threaded `hash_batch` and `mine_range`
+- `src/hugepages.rs` — Linux MADV_HUGEPAGE hints
+- `src/bin/rxminer.rs` — CLI
 - `tests/vectors.rs` — reference known-answer tests
 - `examples/` — debugging helpers used to diff intermediate state against the C++ reference
 
 ## CLI
 
 ```sh
-cargo run --release --bin rxminer -- --key "test key 000" hash "This is a test"
-cargo run --release --bin rxminer -- verify "test key 000" 5468697320697320612074657374
-cargo run --release --bin rxminer -- --key "test key 000" --v2 hash "This is a test"
-cargo run --release --bin rxminer -- --key "test key 000" bench 5
+rxminer --key "test key 000" hash "This is a test"
+rxminer verify "test key 000" 5468697320697320612074657374
+rxminer --key "test key 000" --v2 hash "This is a test"
+rxminer --key "test key 000" commit "hello"
+rxminer --key "test key 000" bench 5 --threads 4
+rxminer --key "test key 000" mine 16 100000 --threads 4
+rxminer --key "test key 000" --cache-file cache.bin --full bench 2
+rxminer --key "test key 000" build-dataset dataset.bin 8
+rxminer --key "test key 000" --dataset-file dataset.bin bench 2
 ```
 
-Inputs that are even-length hex are decoded as bytes; anything else is used as UTF-8 text. `--key` sets the cache key, `--v2` selects the V2 program format.
+Inputs that are even-length hex are decoded as bytes; anything else is UTF-8
+text. `--key` sets the cache key, `--v2` selects the V2 program format,
+`--threads N` spreads bench/mine across workers, `--full` builds the 2 GiB
+dataset in memory, `--cache-file` loads/saves the 256 MiB cache.
 
 ## Known limitations
 
-1. **Performance**: the VM is a plain interpreter (no JIT), and light mode recomputes dataset items on the fly — about 2 H/s on a single core. Correctness work came first; a JIT is the obvious next step.
-2. **Miner**: `rxminer` is a hashing/benchmark CLI. There is no stratum client, thread pool, or huge-pages mode; `Dataset` still allocates the full 2 GiB only when asked.
+1. **JIT coverage**: x86-64 only (other targets fall back to the interpreter),
+   and the JIT is recompiled per `run()` (~160 µs for ~256 instructions).
+2. **Miner**: `rxminer` has no stratum client; there is no GPU hasher.
+3. **V2 soft-AES**: the F/E mix in the JIT uses hardware AES (`aesenc`/`aesdec`),
+   like the interpreter's AES-NI path.
 
 ## Running tests
 
 ```sh
+cargo test --release
 cargo test --release --test vectors
 ```
