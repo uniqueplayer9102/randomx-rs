@@ -114,7 +114,7 @@ pub struct SsInstr {
 }
 
 impl SsInstr {
-    fn to_bytes(&self) -> [u8; 8] {
+    pub fn to_bytes(&self) -> [u8; 8] {
         let mut b = [0u8; 8];
         b[0] = self.opcode;
         b[1] = self.dst;

@@ -155,6 +155,122 @@ impl Cache {
         Cache { memory, programs, reciprocals, compiled: decoded, key: key.to_vec() }
     }
 
+    /// Save the 256 MiB Argon2 memory, superscalar programs and reciprocals
+    /// to a file so a later run can skip the Argon2 fill. The header carries a
+    /// magic, the cache key hash and a layout version; loading rejects any
+    /// mismatch instead of trusting a stale or foreign file.
+    pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let key = &self.key;
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(b"RXCS")?;
+        file.write_all(&1u32.to_le_bytes())?;
+        file.write_all(&(key.len() as u32).to_le_bytes())?;
+        file.write_all(key)?;
+        let mut keyhash = [0u8; 32];
+        crate::blake2b::blake2b(&mut keyhash, key);
+        file.write_all(&keyhash)?;
+        file.write_all(&(CACHE_SIZE_BYTES as u64).to_le_bytes())?;
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(self.memory.as_ptr().cast(), self.memory.len() * 8) };
+        file.write_all(bytes)?;
+        file.write_all(&(self.programs.len() as u32).to_le_bytes())?;
+        for prog in &self.programs {
+            file.write_all(&(prog.addr_reg as u32).to_le_bytes())?;
+            file.write_all(&(prog.program.len() as u32).to_le_bytes())?;
+            for instr in &prog.program {
+                file.write_all(&instr.to_bytes())?;
+            }
+        }
+        file.write_all(&(self.reciprocals.len() as u32).to_le_bytes())?;
+        for r in &self.reciprocals {
+            file.write_all(&r.to_le_bytes())?;
+        }
+        file.flush()
+    }
+
+    /// Load a cache previously written by `save_to_file`. Returns `None` if the
+    /// file is missing, truncated or doesn't match `key`.
+    pub fn load_from_file(key: &[u8], path: &std::path::Path) -> Option<Cache> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).ok()?;
+        if &magic != b"RXCS" {
+            return None;
+        }
+        let mut u32buf = [0u8; 4];
+        file.read_exact(&mut u32buf).ok()?;
+        let version = u32::from_le_bytes(u32buf);
+        if version != 1 {
+            return None;
+        }
+        file.read_exact(&mut u32buf).ok()?;
+        let keylen = u32::from_le_bytes(u32buf) as usize;
+        if keylen > 4096 {
+            return None;
+        }
+        let mut stored_key = vec![0u8; keylen];
+        file.read_exact(&mut stored_key).ok()?;
+        if stored_key != key {
+            return None;
+        }
+        let mut stored_hash = [0u8; 32];
+        file.read_exact(&mut stored_hash).ok()?;
+        let mut want_hash = [0u8; 32];
+        crate::blake2b::blake2b(&mut want_hash, key);
+        if stored_hash != want_hash {
+            return None;
+        }
+        let mut u64buf = [0u8; 8];
+        file.read_exact(&mut u64buf).ok()?;
+        if u64::from_le_bytes(u64buf) != CACHE_SIZE_BYTES as u64 {
+            return None;
+        }
+        let words = CACHE_SIZE_BYTES / 8;
+        let mut memory = vec![0u64; words];
+        let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), words * 8) };
+        file.read_exact(bytes).ok()?;
+        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
+
+        file.read_exact(&mut u32buf).ok()?;
+        let nprogs = u32::from_le_bytes(u32buf) as usize;
+        if nprogs != CACHE_ACCESSES {
+            return None;
+        }
+        let mut programs = Vec::with_capacity(nprogs);
+        for _ in 0..nprogs {
+            file.read_exact(&mut u32buf).ok()?;
+            let addr_reg = u32::from_le_bytes(u32buf) as usize;
+            file.read_exact(&mut u32buf).ok()?;
+            let len = u32::from_le_bytes(u32buf) as usize;
+            let mut program = Vec::with_capacity(len);
+            for _ in 0..len {
+                let mut ib = [0u8; 8];
+                file.read_exact(&mut ib).ok()?;
+                program.push(crate::superscalar::SsInstr {
+                    opcode: ib[0],
+                    dst: ib[1],
+                    src: ib[2],
+                    mod_: ib[3],
+                    imm32: u32::from_le_bytes(ib[4..8].try_into().unwrap()),
+                });
+            }
+            programs.push(SuperscalarProgram { program, addr_reg });
+        }
+        file.read_exact(&mut u32buf).ok()?;
+        let nrec = u32::from_le_bytes(u32buf) as usize;
+        if nrec > 65536 {
+            return None;
+        }
+        let mut reciprocals = Vec::with_capacity(nrec);
+        for _ in 0..nrec {
+            file.read_exact(&mut u64buf).ok()?;
+            reciprocals.push(u64::from_le_bytes(u64buf));
+        }
+        let decoded: Vec<Vec<SsOp>> = programs.iter().map(|p| decode_ss(p, &reciprocals)).collect();
+        Some(Cache { memory, programs, reciprocals, compiled: decoded, key: key.to_vec() })
+    }
+
     /// Byte view of the first `n` bytes of the cache memory.
     #[inline]
     pub fn item_ptr(&self, item: u64) -> &[u64] {
