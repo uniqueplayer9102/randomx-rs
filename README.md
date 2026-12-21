@@ -72,6 +72,7 @@ Cache init uses the AVX2 blamka kernel when the CPU has AVX2 (~0.38 s vs
 ## CLI
 
 ```sh
+rxminer info                       # flags, JIT/AES/AVX2 support, dataset size
 rxminer --key "test key 000" hash "This is a test"
 rxminer verify "test key 000" 5468697320697320612074657374
 rxminer --key "test key 000" --v2 hash "This is a test"

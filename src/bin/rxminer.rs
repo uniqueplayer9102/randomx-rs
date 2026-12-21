@@ -110,7 +110,7 @@ fn parse_input(arg: &str) -> Vec<u8> {
 
 fn usage() -> ! {
     eprintln!("usage: rxminer [--key KEY] [--v2] [--soft-aes] [--threads N] [--affinity MASK] [--init-threads N] [--full] [--cache-file PATH] [--dataset-file PATH] <command> [args]");
-    eprintln!("commands: hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] | build-dataset [path] | stratum <host:port> <login> [password]");
+    eprintln!("commands: info | hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] [start] | build-dataset [path] | stratum <host:port> <login> [password]");
     std::process::exit(2);
 }
 
@@ -248,6 +248,21 @@ fn main() {
     }
 
     match rest[0].as_str() {
+        "info" => {
+            let flags = randomx_rs::c_api::randomx_get_flags();
+            let name = |bit: u32, n: &'static str| -> &'static str { if flags & bit != 0 { n } else { "-" } };
+            println!("rxminer (randomx-rs {})", env!("CARGO_PKG_VERSION"));
+            println!("flags      {}", flags);
+            println!("  jit        {}", name(8, "yes"));
+            println!("  hard_aes   {}", name(2, "yes"));
+            println!("  argon2_avx2 {}", name(64, "yes"));
+            println!("  argon2_ssse3 {}", name(32, "yes"));
+            println!("  large_pages {}", name(1, "yes"));
+            println!("dataset items {}", randomx_rs::dataset::DATASET_ITEMS);
+            println!("scratchpad    2 MiB");
+            println!("hugepages free {}", randomx_rs::hugepages::hugepages_free());
+            println!("soft aes      {}", randomx_rs::cpu::soft_aes_enabled());
+        }
         "hash" => {
             if rest.len() < 2 {
                 usage();
