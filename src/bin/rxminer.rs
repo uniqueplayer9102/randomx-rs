@@ -17,6 +17,7 @@
 //!   build-dataset [threads] [path]  initialize and save the dataset
 
 use randomx_rs::miner::{leading_zero_bits, mine_range};
+use randomx_rs::stratum::{self, Config as StratumConfig, Shared};
 use randomx_rs::{
     calculate_commitment, calculate_hash, Cache, Dataset, Memory, Vm, FLAG_V2,
 };
@@ -40,7 +41,7 @@ fn parse_input(arg: &str) -> Vec<u8> {
 
 fn usage() -> ! {
     eprintln!("usage: rxminer [--key KEY] [--v2] [--threads N] [--full] [--cache-file PATH] <command> [args]");
-    eprintln!("commands: hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] | build-dataset [threads] [path]");
+    eprintln!("commands: hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] | build-dataset [path] | stratum <host:port> <login> [password]");
     std::process::exit(2);
 }
 
@@ -238,6 +239,40 @@ fn main() {
                     start.elapsed().as_secs_f64()
                 ),
                 None => println!("no match in {} nonces ({:.1}s)", limit, start.elapsed().as_secs_f64()),
+            }
+        }
+        "stratum" => {
+            if rest.len() < 3 {
+                usage();
+            }
+            let (host, port) = match rest[1].rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(3333)),
+                None => (rest[1].clone(), 3333),
+            };
+            let login = rest[2].clone();
+            let password = rest.get(3).cloned().unwrap_or_else(|| "x".to_string());
+            let cfg = StratumConfig {
+                host,
+                port,
+                login,
+                password,
+                user_agent: format!("rxminer/0.1 (randomx-rs)"),
+            };
+            let memory = build_memory(&opts);
+            let shared = Arc::new(Shared::new());
+            let flags = opts.flags;
+            let threads = opts.threads;
+            let mem_for_hash = memory.clone();
+            let result = stratum::run_session(&cfg, &shared, threads, move || {
+                let mem = mem_for_hash.clone();
+                let mut vm = Vm::new(flags);
+                Box::new(move |blob: &[u8]| calculate_hash(&mut vm, &mem, blob))
+                    as Box<dyn FnMut(&[u8]) -> [u8; 32] + Send>
+            });
+            shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = result {
+                eprintln!("stratum error: {}", e);
+                std::process::exit(1);
             }
         }
         "build-dataset" => {

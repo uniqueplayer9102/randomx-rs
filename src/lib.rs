@@ -8,6 +8,7 @@ pub mod jit;
 pub mod jit_vm;
 pub mod miner;
 pub mod program;
+pub mod stratum;
 pub mod superscalar;
 pub mod vm;
 
