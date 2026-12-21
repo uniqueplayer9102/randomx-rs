@@ -44,6 +44,7 @@ pub struct Shared {
     pub found: Mutex<Option<Share>>,
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
+    pub hashed: AtomicU64,
     pub started: Instant,
 }
 
@@ -64,6 +65,7 @@ impl Shared {
             found: Mutex::new(None),
             accepted: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
+            hashed: AtomicU64::new(0),
             started: Instant::now(),
         }
     }
@@ -405,6 +407,7 @@ fn mining_worker(shared: &Arc<Shared>, start: u32, stride: u32, hash_fn: &mut dy
             }
             let blob = apply_nonce(&job.blob, nonce);
             let h = hash_fn(&blob);
+            shared.hashed.fetch_add(1, Ordering::Relaxed);
             if hash_meets_target(&h, &job.target) {
                 let mut slot = shared.found.lock().unwrap();
                 if slot.is_none() {
@@ -527,6 +530,38 @@ where
             }
         }
     })
+}
+
+/// Run `run_session` forever, reconnecting with a short backoff whenever the
+/// connection drops (pool restarts, network blips). `stop` ends the loop.
+pub fn run_forever<M>(cfg: &Config, shared: &Arc<Shared>, threads: usize, make_hasher: M)
+where
+    M: Fn() -> Box<dyn FnMut(&[u8]) -> [u8; 32] + Send> + Clone + Send + 'static,
+{
+    let mut backoff = Duration::from_millis(500);
+    while !shared.stop.load(Ordering::Relaxed) {
+        let start = Instant::now();
+        match run_session(cfg, shared, threads, make_hasher.clone()) {
+            Ok(()) => {}
+            Err(e) => {
+                if !shared.stop.load(Ordering::Relaxed) {
+                    eprintln!("stratum: {} (reconnecting in {:?})", e, backoff);
+                }
+            }
+        }
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            backoff = Duration::from_millis(500);
+        } else {
+            backoff = (backoff * 2).min(Duration::from_secs(15));
+        }
+        let until = Instant::now() + backoff;
+        while Instant::now() < until && !shared.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 /// Minimal example server for tests: accepts a login, sends one job, reads one

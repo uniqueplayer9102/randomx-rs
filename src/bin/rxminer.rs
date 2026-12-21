@@ -301,17 +301,37 @@ fn main() {
             let flags = opts.flags;
             let threads = opts.threads;
             let mem_for_hash = memory.clone();
-            let result = stratum::run_session(&cfg, &shared, threads, move || {
+            let reporter = {
+                let shared = shared.clone();
+                let t0 = Instant::now();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                    if shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let hashed = shared.hashed.load(std::sync::atomic::Ordering::Relaxed);
+                    let el = t0.elapsed().as_secs_f64();
+                    let acc = shared.accepted.load(std::sync::atomic::Ordering::Relaxed);
+                    let rej = shared.rejected.load(std::sync::atomic::Ordering::Relaxed);
+                    if hashed > 0 && el > 0.0 {
+                        eprintln!(
+                            "{} hashed, {:.1} H/s, {} accepted, {} rejected",
+                            hashed,
+                            hashed as f64 / el,
+                            acc,
+                            rej
+                        );
+                    }
+                })
+            };
+            stratum::run_forever(&cfg, &shared, threads, move || {
                 let mem = mem_for_hash.clone();
                 let mut vm = Vm::new(flags);
                 Box::new(move |blob: &[u8]| calculate_hash(&mut vm, &mem, blob))
                     as Box<dyn FnMut(&[u8]) -> [u8; 32] + Send>
             });
             shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Err(e) = result {
-                eprintln!("stratum error: {}", e);
-                std::process::exit(1);
-            }
+            let _ = reporter.join();
         }
         "build-dataset" => {
             if rest.len() < 2 {
