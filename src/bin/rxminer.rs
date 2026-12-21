@@ -27,6 +27,51 @@ use std::time::Instant;
 
 const DEFAULT_KEY: &[u8] = b"RandomX example key";
 
+/// Pin the current thread to the first CPU selected by `mask` (bit i => CPU i).
+/// A mask of 0 leaves the thread unpinned (the OS schedules it).
+fn pin_thread(mask: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if mask == 0 {
+            return;
+        }
+        let mut cpu = 0u64;
+        let mut m = mask;
+        while m & 1 == 0 && m != 0 {
+            m >>= 1;
+            cpu += 1;
+        }
+        let mut set = [0u64; 16];
+        let word = (cpu / 64) as usize;
+        if word < set.len() {
+            set[word] |= 1u64 << (cpu % 64);
+            extern "C" {
+                fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+            }
+            unsafe {
+                sched_setaffinity(0, std::mem::size_of::<[u64; 16]>(), set.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mask;
+    }
+}
+
+/// Rotate `mask` so worker `w` gets a different CPU when several are set.
+fn affinity_for_worker(mask: u64, w: usize) -> u64 {
+    if mask == 0 {
+        return 0;
+    }
+    let bits: Vec<u32> = (0..64).filter(|b| mask & (1u64 << b) != 0).collect();
+    if bits.is_empty() {
+        return 0;
+    }
+    1u64 << bits[w % bits.len()]
+}
+
+
 fn parse_input(arg: &str) -> Vec<u8> {
     let stripped = arg.trim();
     if !stripped.is_empty()
@@ -40,7 +85,7 @@ fn parse_input(arg: &str) -> Vec<u8> {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: rxminer [--key KEY] [--v2] [--threads N] [--full] [--cache-file PATH] <command> [args]");
+    eprintln!("usage: rxminer [--key KEY] [--v2] [--threads N] [--affinity MASK] [--init-threads N] [--full] [--cache-file PATH] [--dataset-file PATH] <command> [args]");
     eprintln!("commands: hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] | build-dataset [path] | stratum <host:port> <login> [password]");
     std::process::exit(2);
 }
@@ -52,6 +97,10 @@ struct Options {
     full: bool,
     cache_file: Option<PathBuf>,
     dataset_file: Option<PathBuf>,
+    /// Bitmask of CPUs to pin worker `w` to (0 = no pinning, like the reference).
+    affinity: u64,
+    /// Threads used to fill the dataset (default: same as `--threads`).
+    init_threads: usize,
 }
 
 fn load_cache(opts: &Options) -> Cache {
@@ -84,7 +133,8 @@ fn build_memory(opts: &Options) -> Memory {
         let t = Instant::now();
         let (mut dataset, _) = Dataset::try_new_hugepages();
         let items = randomx_rs::dataset::DATASET_ITEMS;
-        dataset.init_range_parallel(&cache, 0, items, opts.threads);
+        let init_threads = if opts.init_threads == 0 { opts.threads } else { opts.init_threads };
+        dataset.init_range_parallel(&cache, 0, items, init_threads);
         eprintln!(
             "dataset ready: {} items in {:.1}s ({} threads)",
             items,
@@ -106,6 +156,8 @@ fn main() {
         full: false,
         cache_file: None,
         dataset_file: None,
+        affinity: 0,
+        init_threads: 0,
     };
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
@@ -127,6 +179,20 @@ fn main() {
                 opts.threads = args[i].parse().unwrap_or(1).max(1);
             }
             "--full" => opts.full = true,
+            "--affinity" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.affinity = args[i].parse().unwrap_or(0);
+            }
+            "--init-threads" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.init_threads = args[i].parse().unwrap_or(1).max(1);
+            }
             "--cache-file" => {
                 i += 1;
                 if i >= args.len() {
@@ -187,6 +253,7 @@ fn main() {
             let start = Instant::now();
             let threads = opts.threads;
             let last = if threads <= 1 {
+                pin_thread(opts.affinity);
                 let mut vm = Vm::new(opts.flags);
                 let _ = calculate_hash(&mut vm, &memory, b"warmup");
                 let mut last = [0u8; 32];
@@ -202,7 +269,9 @@ fn main() {
                         .map(|w| {
                             let first = w as u64 * per;
                             let count = per.min(nonces.saturating_sub(first));
+                            let pin = affinity_for_worker(opts.affinity, w);
                             scope.spawn(move || {
+                                pin_thread(pin);
                                 let mut vm = Vm::new(opts.flags);
                                 let _ = calculate_hash(&mut vm, memory, b"warmup");
                                 (first..first + count)
@@ -341,7 +410,8 @@ fn main() {
             let cache = load_cache(&opts);
             let t = Instant::now();
             let (mut dataset, huge) = Dataset::try_new_hugepages();
-            dataset.init_range_parallel(&cache, 0, randomx_rs::dataset::DATASET_ITEMS, opts.threads);
+            let init_threads = if opts.init_threads == 0 { opts.threads } else { opts.init_threads };
+            dataset.init_range_parallel(&cache, 0, randomx_rs::dataset::DATASET_ITEMS, init_threads);
             dataset.save_to_file(&path).expect("write dataset");
             println!(
                 "dataset: {} bytes in {:.1}s (hugepages={})",
