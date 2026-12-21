@@ -19,7 +19,8 @@ All official RandomX test vectors pass, and the x86-64 JIT produces the same has
   `randomx_init_cache`, `randomx_alloc_dataset`, `randomx_init_dataset`,
   `randomx_create_vm`, `randomx_vm_set_cache`/`set_dataset`,
   `randomx_calculate_hash*`, `randomx_calculate_commitment`), built as a
-  `cdylib` so a C program can link `-lrandomx_rs`
+  `cdylib` so a C program can link `-lrandomx_rs` (`include/randomx.h` is the
+  header, compiles clean under `-Wall -Wextra`)
 
 ## Performance
 
@@ -59,7 +60,7 @@ Cache init uses the AVX2 blamka kernel when the CPU has AVX2 (~0.38 s vs
 - `src/jit.rs` — x86-64 emitter + superscalar and dataset-item JIT
 - `src/jit_vm.rs` — x86-64 JIT for the VM program loop
 - `src/miner.rs` — threaded `hash_batch` and `mine_range`
-- `src/c_api.rs` — C ABI matching `randomx.h`
+- `src/c_api.rs` — C ABI matching `randomx.h` (header in `include/randomx.h`)
 - `src/stratum.rs` — Stratum client (login/job/keepalive/submit)
 - `src/hugepages.rs` — Linux MADV_HUGEPAGE / MAP_HUGETLB helpers
 - `src/bin/rxminer.rs` — CLI

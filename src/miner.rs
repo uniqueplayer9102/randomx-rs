@@ -1,7 +1,9 @@
 //! Multi-threaded helpers: batched hashing and a nonce search loop.
 
 use crate::dataset::Memory;
-use crate::vm::{calculate_hash, Vm};
+use crate::vm::Vm;
+#[cfg(test)]
+use crate::vm::calculate_hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Count the leading zero bits of a 32-byte hash (big-endian-ish: byte 0 first).
@@ -22,11 +24,31 @@ pub fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
 /// Each thread gets its own `Vm` (per-thread register state) and shares the
 /// cache/dataset through `Arc`, so this is the same work as calling
 /// `calculate_hash` in a loop, just parallel.
+/// Hash a slice of arbitrary inputs through the batched API: the scratchpad
+/// refill for input i+1 overlaps the hash of input i, saving one 2 MiB
+/// scratchpad fill per input (this is what randomx_calculate_hash_first /
+/// next / last exist for).
+fn hash_inputs_batched(vm: &mut Vm, memory: &Memory, inputs: &[Vec<u8>]) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(inputs.len());
+    if inputs.is_empty() {
+        return out;
+    }
+    crate::vm::calculate_hash_first(vm, &inputs[0]);
+    let mut h = [0u8; 32];
+    for input in &inputs[1..] {
+        crate::vm::calculate_hash_next(vm, memory, input, &mut h);
+        out.push(h);
+    }
+    crate::vm::calculate_hash_last(vm, memory, &mut h);
+    out.push(h);
+    out
+}
+
 pub fn hash_batch(flags: u32, memory: &Memory, inputs: &[Vec<u8>], threads: usize) -> Vec<[u8; 32]> {
     let threads = threads.max(1).min(inputs.len().max(1));
     if threads == 1 {
         let mut vm = Vm::new(flags);
-        return inputs.iter().map(|i| calculate_hash(&mut vm, memory, i)).collect();
+        return hash_inputs_batched(&mut vm, memory, inputs);
     }
     let per = (inputs.len() + threads - 1) / threads;
     let mut out = vec![[0u8; 32]; inputs.len()];
@@ -42,8 +64,9 @@ pub fn hash_batch(flags: u32, memory: &Memory, inputs: &[Vec<u8>], threads: usiz
             let memory = memory.clone();
             scope.spawn(move || {
                 let mut vm = Vm::new(flags);
-                for (slot, input) in mine.iter_mut().zip(chunk) {
-                    *slot = calculate_hash(&mut vm, &memory, input);
+                let hashes = hash_inputs_batched(&mut vm, &memory, chunk);
+                for (slot, h) in mine.iter_mut().zip(hashes) {
+                    *slot = h;
                 }
             });
         }
