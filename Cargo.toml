@@ -8,6 +8,7 @@ license = "BSD-3-Clause"
 [lib]
 name = "randomx_rs"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "rxminer"

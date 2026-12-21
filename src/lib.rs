@@ -1,6 +1,7 @@
 pub mod aes;
 pub mod argon2;
 pub mod blake2b;
+pub mod c_api;
 pub mod cpu;
 pub mod dataset;
 pub mod hugepages;

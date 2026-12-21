@@ -4,7 +4,7 @@
 //! pwd = key, salt = "RandomX\x03", t = 3, m = 262144 KiB, lanes = 1, type = d.
 //! This is a direct port of the reference `argon2_ref.c` + `argon2_core.c`.
 
-use crate::blake2b::{blake2b, blake2b_512, blake2b_long, Blake2bState};
+use crate::blake2b::{blake2b_512, blake2b_long, Blake2bState};
 
 pub const ARGON_MEMORY_KIB: u32 = 262144;
 pub const ARGON_ITERATIONS: u32 = 3;
