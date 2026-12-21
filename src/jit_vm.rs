@@ -665,6 +665,7 @@ const ITERATIONS: u32 = 2048;
 
 /// Compile one decoded program to a native loop.
 /// Signature: `extern "C" fn(ctx: *mut VmCtx)`; `v2` selects AES F/E mixing.
+#[allow(dead_code)]
 pub(crate) fn compile_vm(ops: &[Op], config: &ProgramConfig, v2: bool) -> Option<JitCode> {
     compile_vm_n(ops, config, v2, ITERATIONS)
 }
@@ -679,10 +680,12 @@ pub(crate) fn compile_vm_into(ops: &[Op], config: &ProgramConfig, v2: bool, buf:
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn compile_vm_n(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32) -> Option<JitCode> {
     compile_vm_inner(ops, config, v2, iterations)
 }
 
+#[allow(dead_code)]
 fn compile_vm_inner(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32) -> Option<JitCode> {
     let mut c = JitCode::new(ops.len() * 120 + 32 * 1024)?;
     compile_vm_body(ops, config, v2, iterations, &mut c)?;
