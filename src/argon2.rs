@@ -319,6 +319,162 @@ fn has_avx2() -> bool {
     std::is_x86_feature_detected!("avx2")
 }
 
+
+// ---------------------------------------------------------------------------
+// SSSE3 fill (RANDOMX_FLAG_ARGON2_SSSE3 equivalent) — the middle tier for
+// CPUs with SSSE3 but no AVX2. 128-bit lanes, 64 __m128i words per block.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+mod ssse3 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn rot32(x: __m128i) -> __m128i {
+        _mm_shuffle_epi32(x, 0b10_11_00_01)
+    }
+    #[inline(always)]
+    unsafe fn rot24(x: __m128i) -> __m128i {
+        let m = _mm_setr_epi8(3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10);
+        _mm_shuffle_epi8(x, m)
+    }
+    #[inline(always)]
+    unsafe fn rot16(x: __m128i) -> __m128i {
+        let m = _mm_setr_epi8(2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9);
+        _mm_shuffle_epi8(x, m)
+    }
+    #[inline(always)]
+    unsafe fn rot63(x: __m128i) -> __m128i {
+        _mm_xor_si128(_mm_srli_epi64(x, 63), _mm_add_epi64(x, x))
+    }
+    #[inline(always)]
+    unsafe fn f(x: __m128i, y: __m128i) -> __m128i {
+        let z = _mm_mul_epu32(x, y);
+        _mm_add_epi64(_mm_add_epi64(x, y), _mm_add_epi64(z, z))
+    }
+    #[inline(always)]
+    unsafe fn g1(a0: &mut __m128i, a1: &mut __m128i, b0: &mut __m128i, b1: &mut __m128i,
+                 c0: &mut __m128i, c1: &mut __m128i, d0: &mut __m128i, d1: &mut __m128i) {
+        *a0 = f(*a0, *b0);
+        *a1 = f(*a1, *b1);
+        *d0 = rot32(_mm_xor_si128(*d0, *a0));
+        *d1 = rot32(_mm_xor_si128(*d1, *a1));
+        *c0 = f(*c0, *d0);
+        *c1 = f(*c1, *d1);
+        *b0 = rot24(_mm_xor_si128(*b0, *c0));
+        *b1 = rot24(_mm_xor_si128(*b1, *c1));
+    }
+    #[inline(always)]
+    unsafe fn g2(a0: &mut __m128i, a1: &mut __m128i, b0: &mut __m128i, b1: &mut __m128i,
+                 c0: &mut __m128i, c1: &mut __m128i, d0: &mut __m128i, d1: &mut __m128i) {
+        *a0 = f(*a0, *b0);
+        *a1 = f(*a1, *b1);
+        *d0 = rot16(_mm_xor_si128(*d0, *a0));
+        *d1 = rot16(_mm_xor_si128(*d1, *a1));
+        *c0 = f(*c0, *d0);
+        *c1 = f(*c1, *d1);
+        *b0 = rot63(_mm_xor_si128(*b0, *c0));
+        *b1 = rot63(_mm_xor_si128(*b1, *c1));
+    }
+    #[inline(always)]
+    unsafe fn round(a0: &mut __m128i, a1: &mut __m128i, b0: &mut __m128i, b1: &mut __m128i,
+                    c0: &mut __m128i, c1: &mut __m128i, d0: &mut __m128i, d1: &mut __m128i) {
+        g1(a0, a1, b0, b1, c0, c1, d0, d1);
+        g2(a0, a1, b0, b1, c0, c1, d0, d1);
+        // DIAGONALIZE
+        let t0 = _mm_alignr_epi8(*b1, *b0, 8);
+        let t1 = _mm_alignr_epi8(*b0, *b1, 8);
+        *b0 = t0;
+        *b1 = t1;
+        std::mem::swap(c0, c1);
+        let t0 = _mm_alignr_epi8(*d1, *d0, 8);
+        let t1 = _mm_alignr_epi8(*d0, *d1, 8);
+        *d0 = t1;
+        *d1 = t0;
+        g1(a0, a1, b0, b1, c0, c1, d0, d1);
+        g2(a0, a1, b0, b1, c0, c1, d0, d1);
+        // UNDIAGONALIZE
+        let t0 = _mm_alignr_epi8(*b0, *b1, 8);
+        let t1 = _mm_alignr_epi8(*b1, *b0, 8);
+        *b0 = t0;
+        *b1 = t1;
+        std::mem::swap(c0, c1);
+        let t0 = _mm_alignr_epi8(*d0, *d1, 8);
+        let t1 = _mm_alignr_epi8(*d1, *d0, 8);
+        *d0 = t1;
+        *d1 = t0;
+    }
+
+    #[inline(always)]
+    pub unsafe fn fill_block(prev: &Block, refb: &Block, next: &mut Block, with_xor: bool) {
+        let mut state = [_mm_setzero_si128(); 64];
+        let mut block_xy = [_mm_setzero_si128(); 64];
+        let pp = prev.as_ptr() as *const __m128i;
+        let rp = refb.as_ptr() as *const __m128i;
+        let np = next.as_ptr() as *mut __m128i;
+        for i in 0..64 {
+            state[i] = _mm_xor_si128(_mm_loadu_si128(pp.add(i)), _mm_loadu_si128(rp.add(i)));
+        }
+        if with_xor {
+            for i in 0..64 {
+                block_xy[i] = _mm_xor_si128(state[i], _mm_loadu_si128(np.add(i)));
+            }
+        } else {
+            block_xy = state;
+        }
+        for i in 0..8 {
+            let b = i * 8;
+            let mut a0 = state[b];
+            let mut a1 = state[b + 1];
+            let mut b0 = state[b + 2];
+            let mut b1 = state[b + 3];
+            let mut c0 = state[b + 4];
+            let mut c1 = state[b + 5];
+            let mut d0 = state[b + 6];
+            let mut d1 = state[b + 7];
+            round(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1);
+            state[b] = a0; state[b + 1] = a1;
+            state[b + 2] = b0; state[b + 3] = b1;
+            state[b + 4] = c0; state[b + 5] = c1;
+            state[b + 6] = d0; state[b + 7] = d1;
+        }
+        for i in 0..8 {
+            let mut a0 = state[i];
+            let mut a1 = state[8 + i];
+            let mut b0 = state[16 + i];
+            let mut b1 = state[24 + i];
+            let mut c0 = state[32 + i];
+            let mut c1 = state[40 + i];
+            let mut d0 = state[48 + i];
+            let mut d1 = state[56 + i];
+            round(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1);
+            state[i] = a0; state[8 + i] = a1;
+            state[16 + i] = b0; state[24 + i] = b1;
+            state[32 + i] = c0; state[40 + i] = c1;
+            state[48 + i] = d0; state[56 + i] = d1;
+        }
+        for i in 0..64 {
+            _mm_storeu_si128(np.add(i), _mm_xor_si128(state[i], block_xy[i]));
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn argon2_fill_memory_ssse3(key: &[u8], memory: &mut [u64]) {
+        fill_memory_with(key, memory, |p, r, c, x| fill_block(&*p, &*r, &mut *c, x));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_ssse3() -> bool {
+    if let Ok(v) = std::env::var("RANDOMX_RS_NO_SSSE3") {
+        if v != "0" && !v.is_empty() {
+            return false;
+        }
+    }
+    std::is_x86_feature_detected!("ssse3")
+}
+
 /// Shared outer loop of the Argon2d fill, taking a per-block kernel so the
 /// scalar and AVX2 paths share all the index math.
 fn fill_memory_with<F>(key: &[u8], memory: &mut [u64], mut kernel: F)
@@ -417,6 +573,11 @@ pub fn argon2_fill_memory(key: &[u8], memory: &mut [u64]) {
         unsafe { avx2::argon2_fill_memory_avx2(key, memory) };
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_ssse3() {
+        unsafe { ssse3::argon2_fill_memory_ssse3(key, memory) };
+        return;
+    }
     fill_memory_with(key, memory, |pp, rp, cp, with_xor| unsafe {
         fill_block(&*pp, &*rp, &mut *cp, with_xor);
     });
@@ -456,6 +617,33 @@ mod avx2_tests {
             fill_block(&prev, &refb, &mut a, true);
             unsafe { avx2::fill_block(&prev, &refb, &mut b, true) };
             assert_eq!(a, b);
+        }
+    }
+
+
+    #[test]
+    fn ssse3_block_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !has_ssse3() {
+                return;
+            }
+            let mut prev = [0u64; QWORDS];
+            let mut refb = [0u64; QWORDS];
+            for i in 0..QWORDS {
+                prev[i] = (i as u64).wrapping_mul(0x9E3779B97F4A7C15);
+                refb[i] = (i as u64).wrapping_mul(0xBF58476D1CE4E5B9);
+            }
+            let mut a = [0u64; QWORDS];
+            let mut b = [0u64; QWORDS];
+            fill_block(&prev, &refb, &mut a, false);
+            unsafe { ssse3::fill_block(&prev, &refb, &mut b, false) };
+            assert_eq!(a, b, "ssse3 no-xor mismatch");
+            let mut c = [7u64; QWORDS];
+            let mut d = [7u64; QWORDS];
+            fill_block(&prev, &refb, &mut c, true);
+            unsafe { ssse3::fill_block(&prev, &refb, &mut d, true) };
+            assert_eq!(c, d, "ssse3 xor mismatch");
         }
     }
 

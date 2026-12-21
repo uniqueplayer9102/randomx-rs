@@ -14,7 +14,8 @@ All official RandomX test vectors pass, and the x86-64 JIT produces the same has
 - Argon2d cache initialization (256 MiB, matches reference checkpoints)
 - Dataset item generation (matches reference item hashes)
 - End-to-end hash vectors for both v1 and v2 (`hash_vectors_v1`, `hash_vectors_v2`)
-- AVX2 Argon2 fill (the reference `RANDOMX_FLAG_ARGON2_AVX2` path)
+- AVX2 and SSSE3 Argon2 fills (the reference `RANDOMX_FLAG_ARGON2_AVX2` /
+  `RANDOMX_FLAG_ARGON2_SSSE3` paths), with a scalar fallback
 - A C ABI matching `randomx.h` (`randomx_get_flags`, `randomx_alloc_cache`,
   `randomx_init_cache`, `randomx_alloc_dataset`, `randomx_init_dataset`,
   `randomx_create_vm`, `randomx_vm_set_cache`/`set_dataset`,
@@ -45,8 +46,9 @@ to skip the Argon2 fill / 2 GiB init (`Cache::save_to_file`,
 `Dataset::save_to_file`).
 
 Cache init uses the AVX2 blamka kernel when the CPU has AVX2 (~0.38 s vs
-~0.87 s scalar). Set `RANDOMX_RS_NO_AVX2=1` to force the scalar path, and
-`RANDOMX_RS_SOFT_AES=1` (or `--soft-aes`) to force software AES.
+~0.87 s scalar), else the SSSE3 kernel. Set `RANDOMX_RS_NO_AVX2=1` /
+`RANDOMX_RS_NO_SSSE3=1` to step down a tier, and `RANDOMX_RS_SOFT_AES=1` (or
+`--soft-aes`) to force software AES.
 
 ## Layout
 
