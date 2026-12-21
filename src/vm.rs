@@ -318,6 +318,16 @@ impl Vm {
         self.vm_flags & FLAG_V2 != 0
     }
 
+    /// Switch the VM between v1 and v2 program layouts mid-life, like the
+    /// reference's setFlagV2 / clearFlagV2 used by its tests.
+    pub fn set_v2(&mut self, on: bool) {
+        if on {
+            self.vm_flags |= FLAG_V2;
+        } else {
+            self.vm_flags &= !FLAG_V2;
+        }
+    }
+
     /// Fill the scratchpad from the 64-byte seed using AesGenerator1R.
     /// Like the reference `fillAes1Rx4`, the final generator state is written
     /// back into `seed`.
