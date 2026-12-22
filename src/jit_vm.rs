@@ -833,11 +833,13 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
     mov_mr(c, RSP, 128, RCX);
     // r ^= sp[sp_addr0 + 8*i]
     lea_sib(c, RCX, RSI, RCX, 1, 0);
+    mov_mr(c, RSP, 128, RCX); // cache the address for the store phase (like [rsp+8] in the reference)
     for i in 0..8u8 {
         xor_rm(c, rr(i), RCX, (i as i32) * 8);
     }
     // f[i] = cvtdq2pd(sp[sp_addr1 + 8*i])
     lea_sib(c, RCX, RSI, RDX, 1, 0);
+    mov_mr(c, RSP, 136, RCX); // cache for the store phase
     for i in 0..4u8 {
         cvtdq2pd_m(c, i, RCX, (i as i32) * 8);
     }
@@ -917,9 +919,8 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
         }
     }
 
-    // store r[0..7] at scratchpad + sp_addr1
+    // store r[0..7] at scratchpad + sp_addr1 (address cached during the load)
     mov_rm(c, RCX, RSP, 136);
-    add_rr(c, RCX, RSI);
     for i in 0..8u8 {
         mov_mr(c, RCX, (i as i32) * 8, rr(i));
     }
@@ -937,9 +938,8 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
             xorpd(c, i, 4 + i);
         }
     }
-    // store f[0..3] at scratchpad + sp_addr0
+    // store f[0..3] at scratchpad + sp_addr0 (address cached during the load)
     mov_rm(c, RCX, RSP, 128);
-    add_rr(c, RCX, RSI);
     for i in 0..4u8 {
         movdqu_store(c, RCX, (i as i32) * 16, i);
     }
