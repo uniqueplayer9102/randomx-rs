@@ -1,0 +1,63 @@
+//! End-to-end tests for the rxminer CLI (run the built binary).
+
+use std::process::Command;
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rxminer"))
+}
+
+fn out(cmd: &mut Command) -> (String, String, bool) {
+    let o = cmd.output().expect("spawn rxminer");
+    (
+        String::from_utf8_lossy(&o.stdout).to_string(),
+        String::from_utf8_lossy(&o.stderr).to_string(),
+        o.status.success(),
+    )
+}
+
+#[test]
+fn cli_hash_and_verify_vectors() {
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "hash", "This is a test"]));
+    assert!(ok);
+    assert_eq!(so.trim(), "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
+
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "--v2", "hash", "This is a test"]));
+    assert!(ok);
+    assert_eq!(so.trim(), "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f");
+
+    // hex input is decoded as bytes: "5468697320697320612074657374" == "This is a test"
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "hash", "5468697320697320612074657374"]));
+    assert!(ok);
+    assert_eq!(so.trim(), "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
+
+    // verify takes the key as an argument
+    let (so, _, ok) = out(bin().args(["verify", "test key 000", "This is a test"]));
+    assert!(ok);
+    assert_eq!(so.trim(), "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
+}
+
+#[test]
+fn cli_commit_and_info() {
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "commit", "This is a test"]));
+    assert!(ok);
+    assert!(so.contains("d53ccf348b75291b7be76f0a7ac8208bbced734b912f6fca60539ab6f86be919"), "{}", so);
+
+    let (so, _, ok) = out(bin().args(["info"]));
+    assert!(ok);
+    assert!(so.contains("jit"), "{}", so);
+    assert!(so.contains("dataset items"), "{}", so);
+}
+
+#[test]
+fn cli_bench_and_mine() {
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "bench", "2"]));
+    assert!(ok);
+    assert!(so.contains("H/s"), "{}", so);
+
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "mine", "8", "2000"]));
+    assert!(ok);
+    assert!(so.contains("found nonce"), "{}", so);
+    // the hash printed must really have at least 8 leading zero bits
+    let hash_hex = so.split("-> ").nth(1).unwrap().split(' ').next().unwrap();
+    assert!(hash_hex.starts_with("00"), "{}", so);
+}
