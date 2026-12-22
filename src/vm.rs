@@ -596,7 +596,7 @@ impl Vm {
                 None => return false,
             };
             let ok = buf.make_writable()
-                && crate::jit_vm::compile_vm_into(&self.ops, &self.config, v2, &mut buf)
+                && crate::jit_vm::compile_vm_into(&self.ops, &self.config, v2, is_light != 0, &mut buf)
                 && buf.make_executable();
             if !ok {
                 // keep the (possibly writable) buffer around so the next call can retry

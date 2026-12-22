@@ -695,9 +695,9 @@ pub(crate) fn compile_vm(ops: &[Op], config: &ProgramConfig, v2: bool) -> Option
 
 /// Compile into an existing buffer (must be writable and large enough).
 /// Returns false if it does not fit.
-pub(crate) fn compile_vm_into(ops: &[Op], config: &ProgramConfig, v2: bool, buf: &mut JitCode) -> bool {
+pub(crate) fn compile_vm_into(ops: &[Op], config: &ProgramConfig, v2: bool, light: bool, buf: &mut JitCode) -> bool {
     buf.reset();
-    match compile_vm_body(ops, config, v2, ITERATIONS, buf) {
+    match compile_vm_body(ops, config, v2, ITERATIONS, light, buf) {
         Some(()) => true,
         None => false,
     }
@@ -711,13 +711,13 @@ pub(crate) fn compile_vm_n(ops: &[Op], config: &ProgramConfig, v2: bool, iterati
 #[allow(dead_code)]
 fn compile_vm_inner(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32) -> Option<JitCode> {
     let mut c = JitCode::new(ops.len() * 120 + 32 * 1024)?;
-    compile_vm_body(ops, config, v2, iterations, &mut c)?;
+    compile_vm_body(ops, config, v2, iterations, false, &mut c)?;
     Some(c)
 }
 
 /// Emit the loop into `c` (the buffer must be writable). Returns None if the
 /// code does not fit or a fixup is out of range.
-fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32, c: &mut JitCode) -> Option<()> {
+fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32, light: bool, c: &mut JitCode) -> Option<()> {
     let c = c;
     let mut fixups: Vec<Fixup> = Vec::new();
 
@@ -857,51 +857,41 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
     add_rr(c, RDX, RDI);
     c.emit(&[0x0f, 0x18, 0x02]); // prefetchnta [rdx]
 
-    // full vs light: stack slot [rsp+168] = is_light
-    mov_rm(c, RAX, RSP, 168);
-    test_ri(c, RAX, 1);
-    c.emit8(0x0f); c.emit8(0x85); // jnz -> light
-    let jnz_light_at = c.pos();
-    c.emit32(0);
-
-    // full mode: r8..r15 ^= [rdi + rcx + 8*i]
-    for i in 0..8u8 {
-        xor_rm_idx(c, rr(i), RDI, RCX, (i as i32) * 8);
+    // dataset read: the light/full choice is made at compile time, so there
+    // is no per-iteration branch (the reference compiles a separate program
+    // for each mode too).
+    if light {
+        // call item_fn((dataset_offset + rcx) >> 6, &tmp, cache_mem)
+        push_r(c, 8);
+        push_r(c, 9);
+        push_r(c, 10);
+        push_r(c, 11);
+        push_r(c, RSI);
+        push_r(c, RBP); // 6 pushes = 48 bytes, keeps rsp 16-aligned for the call
+        mov_rm(c, RAX, RSP, 144 + 48); // dataset_offset
+        add_rr(c, RAX, RCX);
+        mov_rr(c, RDI, RAX);
+        shr_i(c, RDI, 6);
+        lea_disp(c, RSI, RSP, TMP_ITEM + 48);
+        mov_rm(c, RDX, RSP, 448 + 48); // ctx
+        mov_rm(c, RDX, RDX, OFF_DATASET); // cache memory
+        mov_rm(c, RAX, RSP, 176 + 48); // item_fn
+        call_rax(c);
+        pop_r(c, RBP);
+        pop_r(c, RSI);
+        pop_r(c, 11);
+        pop_r(c, 10);
+        pop_r(c, 9);
+        pop_r(c, 8);
+        for i in 0..8u8 {
+            xor_rm(c, rr(i), RSP, TMP_ITEM + (i as i32) * 8);
+        }
+    } else {
+        // full mode: r8..r15 ^= [rdi + rcx + 8*i]
+        for i in 0..8u8 {
+            xor_rm_idx(c, rr(i), RDI, RCX, (i as i32) * 8);
+        }
     }
-    c.emit8(0xe9);
-    let jmp_after_read = c.pos();
-    c.emit32(0);
-
-    // light mode: call item_fn((dataset_offset + rcx) >> 6, &tmp, cache_mem)
-    let light_at = c.pos();
-    push_r(c, 8);
-    push_r(c, 9);
-    push_r(c, 10);
-    push_r(c, 11);
-    push_r(c, RSI);
-    push_r(c, RBP); // 6 pushes = 48 bytes, keeps rsp 16-aligned for the call
-    // read_ptr = dataset_offset + rcx
-    mov_rm(c, RAX, RSP, 144 + 48); // dataset_offset
-    add_rr(c, RAX, RCX);
-    mov_rr(c, RDI, RAX);
-    shr_i(c, RDI, 6);
-    lea_disp(c, RSI, RSP, TMP_ITEM + 48);
-    mov_rm(c, RDX, RSP, 448 + 48); // ctx
-    mov_rm(c, RDX, RDX, OFF_DATASET); // cache memory
-    mov_rm(c, RAX, RSP, 176 + 48); // item_fn
-    call_rax(c);
-    pop_r(c, RBP);
-    pop_r(c, RSI);
-    pop_r(c, 11);
-    pop_r(c, 10);
-    pop_r(c, 9);
-    pop_r(c, 8);
-    for i in 0..8u8 {
-        xor_rm(c, rr(i), RSP, TMP_ITEM + (i as i32) * 8);
-    }
-    let after_read = c.pos();
-    patch_rel32(c, jnz_light_at, light_at);
-    patch_rel32(c, jmp_after_read, after_read);
 
     // store r[0..7] at scratchpad + sp_addr1
     mov_rm(c, RCX, RSP, 136);
