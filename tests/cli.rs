@@ -61,3 +61,31 @@ fn cli_bench_and_mine() {
     let hash_hex = so.split("-> ").nth(1).unwrap().split(' ').next().unwrap();
     assert!(hash_hex.starts_with("00"), "{}", so);
 }
+
+
+#[test]
+fn cli_cache_file_roundtrip() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("rxc_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let p = path.to_str().unwrap();
+    let (a, _, ok) = out(bin().args(["--key", "test key 000", "--cache-file", p, "hash", "This is a test"]));
+    assert!(ok);
+    assert_eq!(a.trim(), "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
+    // second run loads the cache from disk instead of refilling Argon2
+    let (b, _, ok) = out(bin().args(["--key", "test key 000", "--cache-file", p, "hash", "This is a test"]));
+    assert!(ok);
+    assert_eq!(b.trim(), a.trim());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn cli_soft_aes_and_no_batch_match() {
+    let (a, _, ok) = out(bin().args(["--key", "test key 000", "--soft-aes", "hash", "This is a test"]));
+    assert!(ok);
+    assert_eq!(a.trim(), "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
+
+    let (b, _, ok) = out(bin().args(["--key", "test key 000", "--no-batch", "bench", "2"]));
+    assert!(ok);
+    assert!(b.contains("H/s"), "{}", b);
+}
