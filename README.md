@@ -33,11 +33,16 @@ paths to native code with no external crates:
 - the 2048-iteration VM program loop (`compile_vm`).
 
 Light-mode hashing (recomputing dataset items on the fly) runs at about
-**25 H/s** on one core, up from ~1.9 H/s for the plain interpreter. Full-dataset
-mode (2 GiB precomputed, 4-5 ms per hash, ~170 H/s) is verified to give the same
-hashes as light mode. `Vm::disable_jit` / `Vm::execute` force the interpreter,
-and the unit tests check that both paths agree bit for bit on the official
-vectors (v1 and v2). One JIT code mapping is reused per VM across `run()` calls.
+**40-42 H/s** on one core (~24 ms per hash), up from ~1.9 H/s for the plain
+interpreter and slightly ahead of the C++ reference's JIT (~25-26 ms per hash
+on the same box). Full-dataset mode (2 GiB precomputed) does about
+**250 H/s** (~4 ms per hash), roughly on par with the reference. The VM loop is
+registerised like the reference: rbx counts iterations, rbp holds packed
+ma|mx, rdi the dataset base, rsi the scratchpad; full and light loops are
+compiled separately, and the next iteration's scratchpad lines are prefetched.
+`Vm::disable_jit` / `Vm::execute` force the interpreter, and the unit tests
+check that both paths agree bit for bit on the official vectors (v1 and v2).
+One JIT code mapping is reused per VM across `run()` calls.
 
 Huge pages are requested for the dataset and cache (`madvise(MADV_HUGEPAGE)`);
 when the kernel has a hugetlbfs pool, `hugepages::alloc_large_pages` maps
