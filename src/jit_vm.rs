@@ -885,6 +885,26 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
         movdqu_store(c, RCX, (i as i32) * 16, i);
     }
 
+    // Prefetch the scratchpad lines the *next* iteration will read: the
+    // reference does this in randomx_prefetch_scratchpad (mov rdx, rax;
+    // and eax, MASK; prefetcht0 [rsi+rax]; ror rdx,32; ...). rax holds the
+    // fresh sp_mix (r[read0]^r[read1] at loop end).
+    {
+        mov_rr(c, RAX, rr(rd0 as u8));
+        xor_rr(c, RAX, rr(rd1 as u8));
+        // sp_addr0 = (0 ^ sp_mix) & MASK ; prefetcht0 [rsi + sp_addr0]
+        mov_rr(c, RDX, RAX);
+        and_imm64(c, RDX, SCRATCHPAD_L3_MASK64);
+        lea_sib(c, RCX, RSI, RDX, 1, 0);
+        c.emit(&[0x0f, 0x18, 0x09]); // prefetcht0 [rcx]
+        // sp_addr1 = (0 ^ (sp_mix>>32)) & MASK
+        mov_rr(c, RDX, RAX);
+        shr_i(c, RDX, 32);
+        and_imm64(c, RDX, SCRATCHPAD_L3_MASK64);
+        lea_sib(c, RCX, RSI, RDX, 1, 0);
+        c.emit(&[0x0f, 0x18, 0x09]); // prefetcht0 [rcx]
+    }
+
     // sp_addr0 = 0, sp_addr1 = 0
     xor_rr(c, RBP, RBP);
     xor_rr(c, RDI, RDI);
