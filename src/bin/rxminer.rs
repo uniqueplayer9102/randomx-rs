@@ -137,7 +137,7 @@ fn parse_input(arg: &str) -> Vec<u8> {
 
 fn usage() -> ! {
     eprintln!("usage: rxminer [--key KEY] [--v2] [--soft-aes] [--threads N] [--affinity MASK] [--init-threads N] [--full] [--cache-file PATH] [--dataset-file PATH] <command> [args]");
-    eprintln!("commands: info | hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] [start] | build-dataset [path] | stratum <host:port> <login> [password]");
+    eprintln!("commands: info | hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] [start] | build-dataset [path] | verify-dataset <path> [samples] | stratum <host:port> <login> [password]");
     std::process::exit(2);
 }
 
@@ -468,6 +468,30 @@ fn main() {
             });
             shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = reporter.join();
+        }
+        "verify-dataset" => {
+            if rest.len() < 2 {
+                usage();
+            }
+            let path = PathBuf::from(&rest[1]);
+            let cache = load_cache(&opts);
+            let t = Instant::now();
+            match Dataset::load_from_file(&path) {
+                Ok(ds) => {
+                    let samples: usize = rest.get(2).and_then(|v| v.parse().ok()).unwrap_or(1024);
+                    match ds.verify(&cache, samples) {
+                        Ok(()) => println!("dataset ok: {} random samples matched ({:.1}s)", samples, t.elapsed().as_secs_f64()),
+                        Err(idx) => {
+                            eprintln!("dataset mismatch at item {}", idx);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("could not load dataset {}: {}", path.display(), e);
+                    std::process::exit(1);
+                }
+            }
         }
         "build-dataset" => {
             if rest.len() < 2 {

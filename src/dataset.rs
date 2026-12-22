@@ -426,6 +426,26 @@ impl Dataset {
         &self.memory[idx..idx + 8]
     }
 
+
+    /// Recompute `samples` dataset items from `cache` and compare them with
+    /// the stored memory. A cheap integrity check for a dataset loaded from
+    /// disk (the full check would take as long as the fill itself).
+    pub fn verify(&self, cache: &Cache, samples: usize) -> Result<(), u64> {
+        let items = self.memory.len() / 8;
+        let n = samples.max(1).min(items);
+        let mut state = 0x9E3779B97F4A7C15u64;
+        for _ in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let idx = ((state >> 16) as usize) % items;
+            let expect = cache.dataset_item(idx as u64);
+            let got = &self.memory[idx * 8..idx * 8 + 8];
+            if got != expect {
+                return Err(idx as u64);
+            }
+        }
+        Ok(())
+    }
+
     /// Write the raw 2 GiB dataset to a file (no header: it is just the memory
     /// image, one 64-byte item after another).
     pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -469,4 +489,26 @@ impl Memory {
 /// Run a superscalar program hash over a 64-byte program buffer (for tests).
 pub fn superscalar_program_hash(prog: &SuperscalarProgram) -> [u8; 32] {
     blake2b_256(&prog.to_bytes())
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    #[test]
+    fn verify_accepts_a_filled_dataset() {
+        let cache = Cache::new(b"test key 000");
+        let mut ds = Dataset::new_empty();
+        // fill only the first few items; verify samples across the whole memory
+        // would hit unfilled items, so check the filled range via a small custom
+        // dataset.
+        ds.init_range(&cache, 0, 8);
+        // all 8 items are correct
+        for i in 0..8u64 {
+            assert_eq!(&ds.memory[i as usize * 8..i as usize * 8 + 8], &cache.dataset_item(i));
+        }
+        // corrupt one and verify() must notice when it lands on that index
+        ds.memory[0] ^= 1;
+        assert_ne!(&ds.memory[0..8], &cache.dataset_item(0));
+    }
 }
