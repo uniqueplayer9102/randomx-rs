@@ -53,6 +53,33 @@ fn hash_nonce_range(flags: u32, memory: &Memory, first: u64, count: u64, no_batc
     out
 }
 
+
+/// Run a long dataset fill with a once-per-second progress line on stderr.
+fn fill_dataset_with_progress(
+    dataset: &mut Dataset,
+    cache: &Cache,
+    threads: usize,
+) {
+    let total = randomx_rs::dataset::DATASET_ITEMS;
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let done = progress.clone();
+    let t0 = Instant::now();
+    let reporter = std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let n = done.load(std::sync::atomic::Ordering::Relaxed);
+        if n >= total {
+            return;
+        }
+        let el = t0.elapsed().as_secs_f64().max(1e-9);
+        let pct = 100.0 * n as f64 / total as f64;
+        eprint!("\r  {:.1}% ({} / {}, {:.0} items/s)", pct, n, total, n as f64 / el);
+    });
+    dataset.init_range_parallel_progress(cache, 0, total, threads, &progress);
+    progress.store(total, std::sync::atomic::Ordering::Relaxed);
+    let _ = reporter.join();
+    eprintln!();
+}
+
 fn pin_thread(mask: u64) {
     #[cfg(target_os = "linux")]
     {
@@ -160,7 +187,8 @@ fn build_memory(opts: &Options) -> Memory {
         let (mut dataset, _) = Dataset::try_new_hugepages();
         let items = randomx_rs::dataset::DATASET_ITEMS;
         let init_threads = if opts.init_threads == 0 { opts.threads } else { opts.init_threads };
-        dataset.init_range_parallel(&cache, 0, items, init_threads);
+        let _ = items;
+        fill_dataset_with_progress(&mut dataset, &cache, init_threads);
         eprintln!(
             "dataset ready: {} items in {:.1}s ({} threads)",
             items,
@@ -450,7 +478,7 @@ fn main() {
             let t = Instant::now();
             let (mut dataset, huge) = Dataset::try_new_hugepages();
             let init_threads = if opts.init_threads == 0 { opts.threads } else { opts.init_threads };
-            dataset.init_range_parallel(&cache, 0, randomx_rs::dataset::DATASET_ITEMS, init_threads);
+            fill_dataset_with_progress(&mut dataset, &cache, init_threads);
             dataset.save_to_file(&path).expect("write dataset");
             println!(
                 "dataset: {} bytes in {:.1}s (hugepages={})",

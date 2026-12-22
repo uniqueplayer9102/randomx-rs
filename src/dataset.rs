@@ -361,10 +361,30 @@ impl Dataset {
     /// worker threads. Each chunk of the output is owned by exactly one worker,
     /// so the disjoint slices can be filled in parallel without locking.
     pub fn init_range_parallel(&mut self, cache: &Cache, start_item: u64, end_item: u64, threads: usize) {
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        self.init_range_parallel_progress(cache, start_item, end_item, threads, &progress);
+    }
+
+    /// Same as `init_range_parallel`, bumping `progress` (items done) as it
+    /// goes so a caller can print a progress bar for the 2 GiB fill.
+    pub fn init_range_parallel_progress(
+        &mut self,
+        cache: &Cache,
+        start_item: u64,
+        end_item: u64,
+        threads: usize,
+        progress: &std::sync::atomic::AtomicU64,
+    ) {
         let threads = threads.max(1);
         let total = end_item.saturating_sub(start_item);
         if threads == 1 || total < (threads as u64) * 64 {
-            self.init_range(cache, start_item, end_item);
+            let start = start_item as usize * 8;
+            for (idx, item_number) in (start_item..end_item).enumerate() {
+                let item = cache.dataset_item(item_number);
+                let off = start + idx * 8;
+                self.memory[off..off + 8].copy_from_slice(&item);
+                progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return;
         }
         let per = (total + threads as u64 - 1) / threads as u64;
@@ -383,6 +403,7 @@ impl Dataset {
                     for idx in 0..count as usize {
                         let item = cache.dataset_item(first_item + idx as u64);
                         mine[idx * 8..idx * 8 + 8].copy_from_slice(&item);
+                        progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
             }
