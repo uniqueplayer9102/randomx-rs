@@ -239,9 +239,10 @@ impl Cache {
         }
         let words = CACHE_SIZE_BYTES / 8;
         let mut memory = vec![0u64; words];
+        // advise before the pages are faulted in by the read
+        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
         let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), words * 8) };
         file.read_exact(bytes).ok()?;
-        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
 
         file.read_exact(&mut u32buf).ok()?;
         let nprogs = u32::from_le_bytes(u32buf) as usize;
@@ -462,9 +463,11 @@ impl Dataset {
         let mut file = std::fs::File::open(path)?;
         let words = (DATASET_SIZE_BYTES / 8) as usize;
         let mut memory = vec![0u64; words];
+        // Advise THP *before* the pages are faulted in by read_exact; advising
+        // after the fill leaves them as 4 KiB pages (0% AnonHugePages measured).
+        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
         let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), words * 8) };
         file.read_exact(bytes)?;
-        crate::hugepages::advise_range(memory.as_ptr().cast(), memory.len() * 8);
         Ok(Dataset { memory })
     }
 }
