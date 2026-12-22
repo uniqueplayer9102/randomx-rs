@@ -134,11 +134,19 @@ pub unsafe extern "C" fn randomx_init_dataset(
         return;
     }
     let Some(c) = &(*cache).cache else { return };
-    if let Some(arc) = &mut (*dataset).dataset {
-        // Only mutates when no VM is sharing the dataset (unique ownership).
-        if let Some(ds) = Arc::get_mut(arc) {
-            ds.init_range_parallel(c, start_item, start_item + item_count, 1);
-        }
+    let Some(arc) = &(*dataset).dataset else { return };
+    // The reference allows several threads to call randomx_init_dataset for
+    // disjoint item ranges at once, and VMs to read the dataset concurrently.
+    // Take the raw pointer from the Arc and fill our own disjoint slice: the
+    // items in [start, start+count) belong exclusively to this call.
+    let ds = Arc::as_ptr(arc) as *mut Dataset;
+    let start = start_item as usize * 8;
+    let end = start + item_count as usize * 8;
+    let memory = unsafe { std::slice::from_raw_parts_mut((*ds).memory.as_mut_ptr(), (*ds).memory.len()) };
+    let region = &mut memory[start..end];
+    for (idx, item_number) in (start_item..start_item + item_count).enumerate() {
+        let item = c.dataset_item(item_number);
+        region[idx * 8..idx * 8 + 8].copy_from_slice(&item);
     }
 }
 
@@ -364,6 +372,37 @@ mod tests {
             );
             assert_eq!(crate::hex(&out), "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f");
             randomx_destroy_vm(vm);
+            randomx_release_cache(cache);
+        }
+    }
+
+
+    #[test]
+    fn c_abi_init_dataset_is_concurrent() {
+        unsafe {
+            let cache = randomx_alloc_cache(0);
+            randomx_init_cache(cache, b"test key 000".as_ptr() as *const c_void, 12);
+            let ds = randomx_alloc_dataset(0);
+            // two threads fill disjoint ranges at once (the api-example2 pattern)
+            let a = ds as usize;
+            let b = cache as usize;
+            let t1 = std::thread::spawn(move || {
+                randomx_init_dataset(a as *mut RandomxDataset, b as *mut RandomxCache, 0, 64);
+            });
+            let a2 = ds as usize;
+            let b2 = cache as usize;
+            let t2 = std::thread::spawn(move || {
+                randomx_init_dataset(a2 as *mut RandomxDataset, b2 as *mut RandomxCache, 64, 64);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let mem = randomx_get_dataset_memory(ds) as *const u64;
+            let c = Cache::new(b"test key 000");
+            for i in 0..128u64 {
+                let got = *mem.add((i * 8) as usize);
+                assert_eq!(got, c.dataset_item(i)[0], "item {}", i);
+            }
+            randomx_release_dataset(ds);
             randomx_release_cache(cache);
         }
     }
