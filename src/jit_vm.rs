@@ -692,9 +692,13 @@ fn emit_vm_op(c: &mut JitCode, op: &Op, v2: bool, fixups: &mut Vec<Fixup>) {
             c.emit(&[0x0f, 0xae, 0x14, 0x24]);
         }
         IStore { dst, src, imm, mask } => {
-            mov_rr(c, RCX, rr(dst));
-            add_imm64(c, RCX, imm as u64);
-            and_imm64(c, RCX, mask_of(mask));
+            // lea ecx, [r[dst] + imm] ; and ecx, mask ; add rcx, rsi
+            if imm != 0 {
+                lea_disp32(c, RCX, rr(dst), imm as i32);
+            } else {
+                mov32_rr(c, RCX, rr(dst));
+            }
+            and32_ri(c, RCX, mask_of(mask) as i32);
             add_rr(c, RCX, RSI);
             mov_mr(c, RCX, 0, rr(src));
         }
