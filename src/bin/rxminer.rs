@@ -154,6 +154,10 @@ struct Options {
     init_threads: usize,
     /// Hash one input at a time instead of the batched first/next/last path.
     no_batch: bool,
+    /// bench: print commitments instead of hashes (reference --commit).
+    commit: bool,
+    /// bench: 4-byte cache key seed (reference --seed), or use --key.
+    seed: Option<u32>,
 }
 
 fn load_cache(opts: &Options) -> Cache {
@@ -213,6 +217,8 @@ fn main() {
         affinity: 0,
         init_threads: 0,
         no_batch: false,
+        commit: false,
+        seed: None,
     };
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
@@ -235,6 +241,14 @@ fn main() {
             }
             "--full" => opts.full = true,
             "--no-batch" => opts.no_batch = true,
+            "--commit" => opts.commit = true,
+            "--seed" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                opts.seed = Some(args[i].parse().unwrap_or(0));
+            }
             "--soft-aes" => {
                 std::env::set_var("RANDOMX_RS_SOFT_AES", "1");
             }
@@ -273,6 +287,9 @@ fn main() {
     }
     if rest.is_empty() {
         usage();
+    }
+    if let Some(seed) = opts.seed {
+        opts.key = seed.to_le_bytes().to_vec();
     }
 
     match rest[0].as_str() {
@@ -353,6 +370,13 @@ fn main() {
             };
             let elapsed = start.elapsed();
             let secs = elapsed.as_secs_f64();
+            let last = if opts.commit {
+                // The reference benchmark folds the commitment of the last
+                // block template into the result; here print its commitment.
+                randomx_rs::calculate_commitment(&(nonces - 1).to_le_bytes(), &last)
+            } else {
+                last
+            };
             println!(
                 "{} nonces in {:.3} s = {:.2} H/s (last {})",
                 nonces,

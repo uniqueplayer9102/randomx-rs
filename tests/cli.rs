@@ -133,3 +133,15 @@ fn cli_selftest_and_batch() {
     assert_eq!(lines[0], "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
     assert_eq!(lines[1], "300a0adb47603dedb42228ccb2b211104f4da45af709cd7547cd049e9489c969");
 }
+
+
+#[test]
+fn cli_bench_commit_and_seed() {
+    let (so, _, ok) = out(bin().args(["--key", "test key 000", "--commit", "bench", "2"]));
+    assert!(ok);
+    assert!(so.contains("H/s"), "{}", so);
+
+    let (so, _, ok) = out(bin().args(["--seed", "0", "bench", "2"]));
+    assert!(ok);
+    assert!(so.contains("H/s"), "{}", so);
+}
