@@ -864,8 +864,8 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
     //   v2: xor rbp,rax ; ror rbp,32        (ma ^= mix, then swap)
     //   edx = (low32 rbp) & MASK ; prefetchnta [rdi + rdx]
     // rbp = ma | (mx << 32), rdi = dataset(+offset) or cache memory, rsi = scratchpad.
-    mov_rr(c, RCX, RBP);
-    and_imm64(c, RCX, CACHE_LINE_ALIGN_MASK); // rcx = read offset within the dataset
+    mov32_rr(c, RCX, RBP);
+    and32_ri(c, RCX, CACHE_LINE_ALIGN_MASK as i32); // rcx = read offset (32-bit, like the reference)
     mov_rr(c, RAX, rr(rd2 as u8));
     xor32_rr(c, RAX, rr(rd3 as u8)); // rax = mix (32-bit, zero-extended)
 
@@ -876,8 +876,8 @@ fn compile_vm_body(ops: &[Op], config: &ProgramConfig, v2: bool, iterations: u32
         c.emit8(0x48); c.emit8(0xc1); c.emit8(0xcd); c.emit8(32); // ror rbp, 32
         xor_rr(c, RBP, RAX);
     }
-    mov_rr(c, RDX, RBP);
-    and_imm64(c, RDX, CACHE_LINE_ALIGN_MASK);
+    mov32_rr(c, RDX, RBP);
+    and32_ri(c, RDX, CACHE_LINE_ALIGN_MASK as i32);
     add_rr(c, RDX, RDI);
     c.emit(&[0x0f, 0x18, 0x02]); // prefetchnta [rdx]
 
