@@ -83,6 +83,8 @@ rxminer verify "test key 000" 5468697320697320612074657374
 rxminer --key "test key 000" --v2 hash "This is a test"
 rxminer --key "test key 000" commit "hello"
 rxminer --key "test key 000" bench 5 --threads 4
+rxminer --key "test key 000" --commit bench 5   # commitments instead of hashes
+rxminer --seed 0 bench 5                        # 4-byte seed key (reference default)
 rxminer --key "test key 000" mine 16 100000 --threads 4
 rxminer --key "test key 000" --cache-file cache.bin --full bench 2
 rxminer --key "test key 000" build-dataset dataset.bin 8
