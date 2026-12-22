@@ -256,6 +256,15 @@ fn mov_mr(c: &mut JitCode, base: u8, disp: i32, src: u8) {
 }
 
 #[inline]
+
+/// and r64, imm32 (sign-extended) — shorter than movabs+and when the mask fits.
+fn and_ri32(c: &mut JitCode, dst: u8, imm: i32) {
+    c.emit8(rex(true, 0, 0, dst));
+    c.emit8(0x81);
+    c.emit8(0xe0 | (dst & 7));
+    c.emit32(imm as u32);
+}
+
 fn add_ri32(c: &mut JitCode, dst: u8, imm: i32) {
     if imm >= -128 && imm <= 127 {
         c.emit8(rex(true, 0, 0, dst));
@@ -578,6 +587,7 @@ pub fn compile_superscalar(prog: &crate::superscalar::SuperscalarProgram, recipr
 // ---------------------------------------------------------------------------
 
 #[inline]
+#[allow(dead_code)]
 fn and_rr(c: &mut JitCode, dst: u8, src: u8) {
     emit_rr(c, true, &[0x23], dst, src);
 }
@@ -644,9 +654,8 @@ pub fn compile_dataset_item(cache: &crate::dataset::Cache) -> Option<JitCode> {
 
     for prog in cache.programs.iter() {
         // rsi = cache_memory + (register_value & (CACHE_ITEMS - 1)) * 64
-        mov_ri64(&mut code, 1, crate::dataset::CACHE_ITEMS - 1);
         mov_rr(&mut code, 0, 7);
-        and_rr(&mut code, 0, 1);
+        and_ri32(&mut code, 0, (crate::dataset::CACHE_ITEMS - 1) as i32);
         shl_ri(&mut code, 0, 6);
         add_rr(&mut code, 0, 3);
         mov_rr(&mut code, 6, 0); // rsi = mix address
@@ -696,9 +705,8 @@ pub fn compile_dataset_item(cache: &crate::dataset::Cache) -> Option<JitCode> {
         // Prefetch the cache line for the *next* pass now, so the miss
         // overlaps the rest of this pass's work (the reference does the same).
         // rax = cache_memory + ((rdi & CACHE_MASK) << 6); prefetchnta [rax]
-        mov_ri64(&mut code, 1, crate::dataset::CACHE_ITEMS - 1);
         mov_rr(&mut code, 0, 7);
-        and_rr(&mut code, 0, 1);
+        and_ri32(&mut code, 0, (crate::dataset::CACHE_ITEMS - 1) as i32);
         shl_ri(&mut code, 0, 6);
         add_rr(&mut code, 0, 3);
         // prefetchnta [rax] : 0F 18 /0
