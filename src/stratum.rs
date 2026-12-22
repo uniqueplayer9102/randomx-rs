@@ -472,12 +472,14 @@ where
             if let Some(sh) = share {
                 let job = shared2.job.lock().unwrap().clone();
                 if let Some(job) = job {
+                    // submit the share for the job it was mined on (not the
+                    // newest job, which may have changed while hashing)
                     let blob_hex = hex(&apply_nonce(&job.blob, sh.nonce));
                     let msg = format!(
                         "{{\"id\":{},\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{{\"id\":{},\"job_id\":{},\"nonce\":\"{:08x}\",\"result\":{}}}}}",
                         next_id,
                         escape(&cfg.login),
-                        escape(&job.job_id),
+                        escape(&sh.job_id),
                         sh.nonce,
                         escape(&blob_hex),
                     );
@@ -485,7 +487,8 @@ where
                     send_line(&mut stream, &msg)?;
                     last_submit = Instant::now();
                 }
-                continue;
+                // no `continue`: fall through and read from the socket so a
+                // new job notification is never starved by continuous shares
             }
             // keepalive every 30 s
             if last_submit.elapsed() > Duration::from_secs(30) {
@@ -680,5 +683,66 @@ mod e2e {
         assert!(submit.contains("\"method\":\"submit\""), "got: {}", submit);
         assert!(submit.contains("\"job_id\":\"j1\""));
         assert!(submit.contains("\"nonce\":"));
+    }
+
+    /// Fake pool: sends a job, then a new job notification; checks the miner
+    /// picks up the new job id in the next submit.
+    #[test]
+    fn job_switch_is_picked_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut login = String::new();
+            reader.read_line(&mut login).unwrap();
+            let resp = r#"{"id":1,"jsonrpc":"2.0","result":{"id":"rig","job":{"blob":"0000000000000000000000000000000000000000000000000000000000000000000000000000000000","target":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","job_id":"j1","height":1},"status":"OK"}}"#;
+            s.write_all(resp.as_bytes()).unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut submit = String::new();
+            reader.read_line(&mut submit).unwrap();
+            // push a new job; the miner may keep submitting j1 shares in the
+            // meantime, so read until a submit carries the new job id.
+            let job = r#"{"jsonrpc":"2.0","method":"job","params":{"blob":"0000000000000000000000000000000000000000000000000000000000000000000000000000000000","target":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","job_id":"j2","height":2}}"#;
+            s.write_all(job.as_bytes()).unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut submit2 = String::new();
+            for _ in 0..8 {
+                submit2.clear();
+                if reader.read_line(&mut submit2).unwrap() == 0 {
+                    break;
+                }
+                if submit2.contains("\"job_id\":\"j2\"") {
+                    break;
+                }
+            }
+            (submit, submit2)
+        });
+        let cfg = Config {
+            host: "127.0.0.1".into(),
+            port,
+            login: "rig".into(),
+            password: "x".into(),
+            user_agent: "test".into(),
+        };
+        let shared = Arc::new(Shared::new());
+        let shared2 = shared.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = run_session(&cfg, &shared2, 1, move || {
+                Box::new(|blob: &[u8]| {
+                    let mut h = [0u8; 32];
+                    for (i, b) in blob.iter().take(32).enumerate() {
+                        h[i] = *b;
+                    }
+                    h[31] = 0;
+                    h
+                }) as Box<dyn FnMut(&[u8]) -> [u8; 32] + Send>
+            });
+        });
+        let (s1, s2) = server.join().unwrap();
+        shared.stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert!(s1.contains("\"job_id\":\"j1\""), "{}", s1);
+        assert!(s2.contains("\"job_id\":\"j2\""), "{}", s2);
     }
 }

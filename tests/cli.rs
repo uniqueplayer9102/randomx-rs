@@ -89,3 +89,18 @@ fn cli_soft_aes_and_no_batch_match() {
     assert!(ok);
     assert!(b.contains("H/s"), "{}", b);
 }
+
+
+#[test]
+fn cli_verify_dataset_rejects_a_bogus_file() {
+    // A file that is not a dataset should be rejected with a non-zero exit.
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("rxds_{}.bin", std::process::id()));
+    std::fs::write(&path, b"not a dataset").unwrap();
+    let o = bin()
+        .args(["--key", "test key 000", "verify-dataset", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let _ = std::fs::remove_file(&path);
+}
