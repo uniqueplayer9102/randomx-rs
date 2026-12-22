@@ -67,12 +67,17 @@ Cache init uses the AVX2 blamka kernel when the CPU has AVX2 (~0.38 s vs
 - `src/hugepages.rs` — Linux MADV_HUGEPAGE / MAP_HUGETLB helpers
 - `src/bin/rxminer.rs` — CLI
 - `tests/vectors.rs` — reference known-answer tests
+- `tests/cli.rs` — end-to-end rxminer CLI checks
+- `tests/c_abi_check.sh` — builds include/randomx.h against the cdylib
 - `examples/diff_ref.rs` — dump program/ss/rng/state to diff against the C++ reference
+- `examples/capi_hash.c` — minimal C program using the C ABI
 
 ## CLI
 
 ```sh
 rxminer info                       # flags, JIT/AES/AVX2 support, dataset size
+rxminer selftest                   # run the official v1/v2 vectors in-process
+printf 'input one\ninput two\n' | rxminer batch   # hash stdin lines
 rxminer --key "test key 000" hash "This is a test"
 rxminer verify "test key 000" 5468697320697320612074657374
 rxminer --key "test key 000" --v2 hash "This is a test"
@@ -81,6 +86,7 @@ rxminer --key "test key 000" bench 5 --threads 4
 rxminer --key "test key 000" mine 16 100000 --threads 4
 rxminer --key "test key 000" --cache-file cache.bin --full bench 2
 rxminer --key "test key 000" build-dataset dataset.bin 8
+rxminer --key "test key 000" verify-dataset dataset.bin 1024
 rxminer --key "test key 000" --dataset-file dataset.bin bench 2
 rxminer --threads 4 stratum pool.example.org:3333 <wallet-or-worker> x
 ```
