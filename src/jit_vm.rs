@@ -476,6 +476,19 @@ fn mask_of(m: MemMask) -> u64 {
 fn imm_scratch(dst: u8) -> u8 {
     if dst == RCX { RDX } else { RCX }
 }
+/// lea r32, [base + disp]  (32-bit destination: zero-extends)
+fn lea_disp32(c: &mut JitCode, dst: u8, base: u8, disp: i32) {
+    if let Some(r) = rex_opt(false, dst, 0, base) { c.emit8(r); }
+    c.emit8(0x8d);
+    modrm_disp(c, dst, base, disp);
+}
+/// and r32, imm32
+fn and32_ri(c: &mut JitCode, dst: u8, imm: i32) {
+    if let Some(r) = rex_opt(false, 0, 0, dst) { c.emit8(r); }
+    c.emit8(0x81);
+    c.emit8(0xe0 | (dst & 7));
+    c.emit32(imm as u32);
+}
 fn and_imm64(c: &mut JitCode, dst: u8, imm: u64) {
     if imm <= i32::MAX as u64 {
         and_ri(c, dst, imm as i32);
@@ -508,19 +521,24 @@ fn add_imm64(c: &mut JitCode, dst: u8, imm: u64) {
 /// Sets RCX to `scratchpad + ((r[src] (or 0 if src==dst) + imm) & mask)`.
 fn scratch_addr(c: &mut JitCode, src: u8, dst: u8, imm: u64, mask: u64) {
     if src == dst {
-        mov_ri(c, RCX, imm & mask);
+        // lea ecx, [imm & mask]  (32-bit, zero-extended)
+        let v = (imm & mask) as u32;
+        mov32_ri(c, RCX, v);
+        add_rr(c, RCX, RSI);
     } else {
-        mov_rr(c, RCX, rr(src));
-        add_imm64(c, RCX, imm);
-        and_imm64(c, RCX, mask);
+        scratch_addr_raw(c, src, imm, mask);
     }
-    add_rr(c, RCX, RSI);
 }
-/// Same, but always uses r[src] as the base (the F*M ops in the interpreter).
+/// lea ecx, [r[src] + imm] ; and ecx, mask ; add rcx, rsi
+/// (mirrors the reference genAddressReg: 32-bit lea + 32-bit and).
 fn scratch_addr_raw(c: &mut JitCode, src: u8, imm: u64, mask: u64) {
-    mov_rr(c, RCX, rr(src));
-    add_imm64(c, RCX, imm);
-    and_imm64(c, RCX, mask);
+    // lea ecx, [r[src] + imm] ; and ecx, mask ; add rcx, rsi
+    if imm != 0 {
+        lea_disp32(c, RCX, rr(src), imm as i32);
+    } else {
+        mov32_rr(c, RCX, rr(src));
+    }
+    and32_ri(c, RCX, mask as i32);
     add_rr(c, RCX, RSI);
 }
 
@@ -537,10 +555,12 @@ fn emit_vm_op(c: &mut JitCode, op: &Op, v2: bool, fixups: &mut Vec<Fixup>) {
     match *op {
         IAddRS { dst, src, shift, imm } => {
             let d = rr(dst);
-            mov_rr(c, RCX, rr(src));
-            shl_i(c, RCX, shift);
-            add_rr(c, d, RCX);
-            add_imm64(c, d, imm);
+            // lea dst, [dst + src*(1<<shift) + disp]  (one instruction)
+            if imm != 0 {
+                lea_sib(c, d, d, rr(src), 1 << shift, imm as i32);
+            } else {
+                lea_sib(c, d, d, rr(src), 1 << shift, 0);
+            }
         }
         IAddM { dst, src, imm, mask } => {
             scratch_addr(c, src, dst, imm as u64, mask_of(mask));
