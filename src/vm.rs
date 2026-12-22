@@ -483,8 +483,14 @@ pub struct Vm {
     pub disable_jit: bool,
     /// Test hook: number of iterations (default PROGRAM_ITERATIONS).
     pub iterations: u32,
-    /// Reusable JIT code buffer (one mapping per VM, flipped RW->RX per run).
+    /// Reusable JIT code buffer (one mapping per VM).
     jit_buf: Option<crate::jit::JitCode>,
+    /// True when `jit_buf` already holds the machine code for the current
+    /// `ops`/`v2`/mode, so `run()` can skip the recompile and the RW->RX flip.
+    /// `calculate_hash` runs the same program 8 times in a row, and an
+    /// mprotect round trip on the code mapping costs ~144us (TLB shootdown),
+    /// which is significant next to a ~450us run.
+    jit_valid: bool,
 }
 
 pub const FLAG_V2: u32 = 1 << 8;
@@ -505,6 +511,7 @@ impl Vm {
             disable_jit: false,
             iterations: PROGRAM_ITERATIONS,
             jit_buf: None,
+            jit_valid: false,
         }
     }
 
@@ -516,10 +523,14 @@ impl Vm {
     /// Switch the VM between v1 and v2 program layouts mid-life, like the
     /// reference's setFlagV2 / clearFlagV2 used by its tests.
     pub fn set_v2(&mut self, on: bool) {
+        let was = self.v2();
         if on {
             self.vm_flags |= FLAG_V2;
         } else {
             self.vm_flags &= !FLAG_V2;
+        }
+        if was != self.v2() {
+            self.jit_valid = false;
         }
     }
 
@@ -553,6 +564,7 @@ impl Vm {
         self.dataset_offset = (e[13] % (DATASET_EXTRA_ITEMS + 1)) * ITEM_SIZE as u64;
         self.ops = decode(&prog);
         self.program = Some(prog);
+        self.jit_valid = false;
     }
 
     /// Run one VM program (the reference's `run(seed)`): generate + execute.
@@ -595,14 +607,18 @@ impl Vm {
                 Some(b) => b,
                 None => return false,
             };
-            let ok = buf.make_writable()
-                && crate::jit_vm::compile_vm_into(&self.ops, &self.config, v2, is_light != 0, &mut buf)
-                && buf.make_executable();
-            if !ok {
-                // keep the (possibly writable) buffer around so the next call can retry
-                let _ = buf.make_executable();
-                self.jit_buf = Some(buf);
-                return false;
+            if !self.jit_valid {
+                let ok = buf.make_writable()
+                    && crate::jit_vm::compile_vm_into(&self.ops, &self.config, v2, is_light != 0, &mut buf)
+                    && buf.make_executable();
+                if !ok {
+                    // keep the (possibly writable) buffer around so the next call can retry
+                    let _ = buf.make_executable();
+                    self.jit_buf = Some(buf);
+                    self.jit_valid = false;
+                    return false;
+                }
+                self.jit_valid = true;
             }
             let code_ptr = buf.as_ptr();
             self.jit_buf = Some(buf);
