@@ -104,3 +104,32 @@ fn cli_verify_dataset_rejects_a_bogus_file() {
     assert!(!o.status.success());
     let _ = std::fs::remove_file(&path);
 }
+
+
+#[test]
+fn cli_selftest_and_batch() {
+    let (so, _, ok) = out(bin().args(["selftest"]));
+    assert!(ok);
+    assert!(so.contains("all vectors passed"), "{}", so);
+
+    // batch reads lines from stdin
+    use std::io::Write;
+    let mut child = bin()
+        .args(["--key", "test key 000", "batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"This is a test\nLorem ipsum dolor sit amet\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    let so = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = so.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", so);
+    assert_eq!(lines[0], "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
+    assert_eq!(lines[1], "300a0adb47603dedb42228ccb2b211104f4da45af709cd7547cd049e9489c969");
+}

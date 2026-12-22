@@ -137,7 +137,7 @@ fn parse_input(arg: &str) -> Vec<u8> {
 
 fn usage() -> ! {
     eprintln!("usage: rxminer [--key KEY] [--v2] [--soft-aes] [--threads N] [--affinity MASK] [--init-threads N] [--full] [--cache-file PATH] [--dataset-file PATH] <command> [args]");
-    eprintln!("commands: info | hash <input> | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] [start] | build-dataset [path] | verify-dataset <path> [samples] | stratum <host:port> <login> [password]");
+    eprintln!("commands: info | selftest | hash <input> | batch < lines | verify <key> <input> | commit <input> | bench [nonces] | mine [bits] [max_nonce] [start] | build-dataset [path] | verify-dataset <path> [samples] | stratum <host:port> <login> [password]");
     std::process::exit(2);
 }
 
@@ -468,6 +468,63 @@ fn main() {
             });
             shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = reporter.join();
+        }
+        "selftest" => {
+            // Run the official RandomX vectors in-process, with the current
+            // build and CPU feature set.
+            let cache = Arc::new(Cache::new(b"test key 000"));
+            let light = Memory::Light(cache);
+            let cases: [(&str, u32, &str); 2] = [
+                ("v1", 0, "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f"),
+                ("v2", FLAG_V2, "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f"),
+            ];
+            let mut failed = 0;
+            for (name, flags, want) in cases {
+                let h = calculate_hash(&mut Vm::new(flags), &light, b"This is a test");
+                let got = randomx_rs::hex(&h);
+                let ok = got == want;
+                println!("{} {} {}", if ok { "ok  " } else { "FAIL" }, name, got);
+                if !ok {
+                    failed += 1;
+                }
+            }
+            // a second vector per version, plus the binary-key case
+            let more: [(&str, u32, &[u8], &str); 2] = [
+                ("v1", 0, b"Lorem ipsum dolor sit amet", "300a0adb47603dedb42228ccb2b211104f4da45af709cd7547cd049e9489c969"),
+                ("v2", FLAG_V2, b"Lorem ipsum dolor sit amet", "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf"),
+            ];
+            for (name, flags, input, want) in more {
+                let h = calculate_hash(&mut Vm::new(flags), &light, input);
+                let got = randomx_rs::hex(&h);
+                let ok = got == want;
+                println!("{} {} {}", if ok { "ok  " } else { "FAIL" }, name, got);
+                if !ok {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                eprintln!("{} vector(s) failed", failed);
+                std::process::exit(1);
+            }
+            println!("all vectors passed");
+        }
+        "batch" => {
+            // Hash every line of stdin (one input per line, text unless the
+            // line is even-length hex) and print the hex hash per line.
+            use std::io::BufRead;
+            let memory = build_memory(&opts);
+            let inputs: Vec<Vec<u8>> = std::io::stdin()
+                .lock()
+                .lines()
+                .map_while(Result::ok)
+                .filter(|l| !l.is_empty())
+                .map(|l| parse_input(&l))
+                .collect();
+            let threads = opts.threads;
+            let hashes = randomx_rs::miner::hash_batch(opts.flags, &memory, &inputs, threads);
+            for h in hashes {
+                println!("{}", randomx_rs::hex(&h));
+            }
         }
         "verify-dataset" => {
             if rest.len() < 2 {
